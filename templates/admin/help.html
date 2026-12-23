@@ -8,51 +8,31 @@
   </div>
 </div>
 
-<div class="section-title" style="margin-top:0">{{ t('help.section_basics') }}</div>
+{% macro qa(question, answer) %}
 <div class="card help-card">
-  <p><strong>{{ t('help.what_is_module_q') }}</strong></p>
-  <p class="muted">
-    {{ t('help.what_is_module_a', modules_link='<a href="' + url_for('admin.modules') + '">' + t('nav.modules') + '</a>') | safe }}
-  </p>
+  <p><strong>{{ question }}</strong></p>
+  <p class="muted">{{ answer | safe }}</p>
 </div>
+{% endmacro %}
+
+<div class="section-title" style="margin-top:0">{{ t('help.section_connect') }}</div>
+{{ qa(t('help.how_join_q'), t('help.how_join_a')) }}
+{{ qa(t('help.more_than_8_q'), t('help.more_than_8_a')) }}
 <div class="card help-card">
-  <p><strong>{{ t('help.what_is_hotspot_q') }}</strong></p>
-  <p class="muted">
-    {{ t('help.what_is_hotspot_a', hotspot_link='<a href="' + url_for('admin.hotspot') + '">' + t('nav.hotspot') + '</a>') | safe }}
-  </p>
+  {% include "portal/_router_diagram.html" %}
+  <p style="margin-top: 10px;"><a href="/connect-help" target="_blank">{{ t('connect.router_link') }}</a></p>
 </div>
+{{ qa(t('help.phone_cannot_open_q'), t('help.phone_cannot_open_a')) }}
 
 <div class="section-title">{{ t('help.section_hotspot_wont_start') }}</div>
-<div class="card help-card">
-  <p><strong>{{ t('help.admin_rights_q') }}</strong></p>
-  <p class="muted">
-    {{ t('help.admin_rights_a') | safe }}
-  </p>
-</div>
-<div class="card help-card">
-  <p><strong>{{ t('help.no_internet_q') }}</strong></p>
-  <p class="muted">
-    {{ t('help.no_internet_a') | safe }}
-  </p>
-</div>
-<div class="card help-card">
-  <p><strong>{{ t('help.netsh_error_q') }}</strong></p>
-  <p class="muted">
-    {{ t('help.netsh_error_a') | safe }}
-  </p>
-</div>
+{{ qa(t('help.admin_rights_q'), t('help.admin_rights_a')) }}
+{{ qa(t('help.no_internet_q'), t('help.no_internet_a')) }}
+{{ qa(t('help.netsh_error_q'), t('help.netsh_error_a')) }}
 
-<div class="section-title">{{ t('help.section_download_fails') }}</div>
-<div class="card help-card">
-  <p class="muted">
-    {{ t('help.download_fails_intro') | safe }}
-  </p>
-  <ul class="muted" style="margin: 8px 0 0 18px; line-height: 1.8;">
-    <li>{{ t('help.download_fails_disk_space') }}</li>
-    <li>{{ t('help.download_fails_connection') }}</li>
-    <li>{{ t('help.download_fails_retry_later') }}</li>
-  </ul>
-</div>
+<div class="section-title">{{ t('help.section_content') }}</div>
+{{ qa(t('help.updates_q'), t('help.updates_a')) }}
+{{ qa(t('help.second_pc_q'), t('help.second_pc_a')) }}
+{{ qa(t('help.download_fails_q'), t('help.download_fails_a')) }}
 
 <div class="section-title">{{ t('help.section_something_else') }}</div>
 <div class="card help-card">
@@ -63,10 +43,6 @@
 
 <style>
   .help-card { margin-bottom: 14px; }
-  .help-card p:first-child { margin-top: 0; }
-  .help-card code {
-    background: var(--surface2); padding: 1px 6px; border-radius: 4px;
-    font-size: 12.5px;
-  }
+  .help-card code { background: var(--surface2); padding: 1px 6px; border-radius: 4px; font-size: 12.5px; }
 </style>
 {% endblock %}

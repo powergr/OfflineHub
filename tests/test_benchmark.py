@@ -146,9 +146,9 @@ def test_route_returns_a_result_for_a_logged_in_admin(isolated_dirs, tmp_path, m
     assert "assistant_phi4_mini" in body["models"]
 
 
-def test_llm_tab_renders_the_check_button_and_note_slots(isolated_dirs, tmp_path, monkeypatch):
+def test_content_page_offers_the_check_and_every_model(isolated_dirs, tmp_path, monkeypatch):
     app, _ = _make_app(isolated_dirs, tmp_path, monkeypatch)
-    html = _authed_client(app).get("/admin/modules").get_data(as_text=True)
-    assert 'id="bench-btn"' in html
-    for key in LLM_CATALOGUE:
-        assert f'id="llm-note-{key}"' in html
+    html = _authed_client(app).get("/admin/content").get_data(as_text=True)
+    assert 'id="bench"' in html and 'id="bench-result"' in html
+    for key, model in LLM_CATALOGUE.items():
+        assert key in html and model["name"] in html

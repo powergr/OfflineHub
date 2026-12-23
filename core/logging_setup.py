@@ -14,7 +14,8 @@ import logging
 import logging.handlers
 import os
 
-LOG_DIR = r"C:\OfflineHub\logs"
+from core.paths import LOG_DIR
+
 LOG_FILE = os.path.join(LOG_DIR, "offlinehub.log")
 
 _configured = False

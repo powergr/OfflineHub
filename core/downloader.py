@@ -12,18 +12,20 @@ import errno
 import hashlib
 import logging
 import os
+import re
+import shutil
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import xml.etree.ElementTree as ET
 from typing import Callable
 
 import requests
 
+from core.paths import BASE_DIR, DOWNLOAD_DIR, MODULES_DIR
+
 logger = logging.getLogger(__name__)
 
-BASE_DIR     = r"C:\OfflineHub"
-MODULES_DIR  = os.path.join(BASE_DIR, "modules")
-DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 CATALOG_URL = "https://library.kiwix.org/catalog/v2/entries"
@@ -54,16 +56,16 @@ CATALOGUE: dict[str, dict] = {
     "wikipedia_en_mini": {
         "name":        "Wikipedia (English, Mini)",
         "emoji":       "📚",
-        "description": "Top Wikipedia articles, text only, no images.",
+        "description": "All Wikipedia articles, short introductions only, no pictures.",
         "opds_name":   "wikipedia_en_all",
         "opds_flavour": "mini",
         "category":    "reference",
         "server":      "zim",
     },
     "gutenberg_lcc_l": {
-        "name":        "Project Gutenberg (Literature)",
+        "name":        "Project Gutenberg (Education)",
         "emoji":       "📖",
-        "description": "English & American literature (LCC class L).",
+        "description": "Classic books about teaching and education (LCC class L).",
         "opds_name":   "gutenberg_en_lcc-l",
         "opds_flavour": None,
         "category":    "reference",
@@ -126,7 +128,7 @@ CATALOGUE: dict[str, dict] = {
     "wikipedia_es_mini": {
         "name":        "Wikipedia (Spanish, Mini)",
         "emoji":       "🇪🇸",
-        "description": "Top Spanish Wikipedia articles, text only, no images.",
+        "description": "All Spanish Wikipedia articles, short introductions only, no pictures.",
         "opds_name":   "wikipedia_es_all",
         "opds_flavour": "mini",
         "lang":        "spa",
@@ -146,7 +148,7 @@ CATALOGUE: dict[str, dict] = {
     "wikipedia_fr_mini": {
         "name":        "Wikipedia (French, Mini)",
         "emoji":       "🇫🇷",
-        "description": "Top French Wikipedia articles, text only, no images.",
+        "description": "All French Wikipedia articles, short introductions only, no pictures.",
         "opds_name":   "wikipedia_fr_all",
         "opds_flavour": "mini",
         "lang":        "fra",
@@ -305,19 +307,97 @@ CATALOGUE: dict[str, dict] = {
     },
 }
 
-# Recommended "install everything a normal school wants" default, used by
-# the single "Install Starter Bundle" button so a new admin doesn't have to
-# individually evaluate all six Quick Start cards on day one. Deliberately
-# NOT wikipedia_en_mini - checked its real live-resolved size while picking
-# this list and "mini" is still ~12GB (no images, but still every article),
-# a surprising default for a "day one, don't think about it" button.
-# wikipedia_en_simple (~450MB, Simple English's much smaller article set)
-# + gutenberg literature + a kids' encyclopedia + a small dictionary
-# together land around ~1.2GB - a sensible default that still covers
-# general reference, literature, and a younger-reader-friendly source.
-STARTER_BUNDLE_KEYS: list[str] = [
-    "wikipedia_en_simple", "gutenberg_lcc_l", "vikidia_en", "wiktionary_en_simple",
-]
+# Extra items used by the ready-made collections (content-list.json). Names
+# and flavours were checked live against the Kiwix catalogue.
+def _item(name, emoji, description, opds_name, flavour, category="languages", lang=None):
+    item = {"name": name, "emoji": emoji, "description": description, "opds_name": opds_name,
+            "opds_flavour": flavour, "category": category, "server": "zim"}
+    if lang:
+        item["lang"] = lang
+    return item
+
+
+CATALOGUE.update({
+    "wikipedia_en_simple_full": _item("Wikipedia (Simple English, with pictures)", "🔤",
+        "Encyclopedia in easy English, with pictures.", "wikipedia_en-simple_all", "maxi", "reference"),
+    "wikipedia_en_medicine": _item("Medical encyclopedia", "🩺",
+        "Health and medicine articles from Wikipedia.", "wikipedia_en_medicine", "nopic", "more"),
+    "gutenberg_literature_en": _item("Project Gutenberg (Literature)", "📖",
+        "Classic literature from Project Gutenberg.", "gutenberg_en_lcc-pn", None, "reference"),
+    "wikipedia_es_top": _item("Wikipedia (Spanish, top articles)", "📚",
+        "The most used Spanish Wikipedia articles.", "wikipedia_es_top", "nopic", lang="spa"),
+    "wikipedia_es_medicine": _item("Medical encyclopedia (Spanish)", "🩺",
+        "Health and medicine articles in Spanish.", "wikipedia_es_medicine", "maxi", lang="spa"),
+    "wiktionary_es": _item("Dictionary (Spanish)", "📔",
+        "Spanish dictionary from Wiktionary.", "wiktionary_es_all", "nopic", lang="spa"),
+    "wikipedia_es_full": _item("Wikipedia (Spanish, full text)", "📚",
+        "All Spanish Wikipedia articles, without pictures.", "wikipedia_es_all", "nopic", lang="spa"),
+    "wikibooks_es": _item("Wikibooks (Spanish)", "📓",
+        "Textbooks and study guides in Spanish.", "wikibooks_es_all", "maxi", lang="spa"),
+    "wikivoyage_es": _item("Travel guide (Spanish)", "🧭",
+        "Travel guide in Spanish from Wikivoyage.", "wikivoyage_es_all", "maxi", lang="spa"),
+    "phet_es": _item("Science lab (Spanish)", "🧪",
+        "Interactive science and maths simulations in Spanish.", "phet_es_all", None, lang="spa"),
+    "gutenberg_es": _item("Project Gutenberg (Spanish)", "📖",
+        "Classic books in Spanish.", "gutenberg_es_all", None, lang="spa"),
+    "wikipedia_fr_top": _item("Wikipedia (French, top articles)", "📚",
+        "The most used French Wikipedia articles.", "wikipedia_fr_top", "nopic", lang="fra"),
+    "wikipedia_fr_medicine": _item("Medical encyclopedia (French)", "🩺",
+        "Health and medicine articles in French.", "wikipedia_fr_medicine", "maxi", lang="fra"),
+    "wiktionary_fr": _item("Dictionary (French)", "📔",
+        "French dictionary from Wiktionary.", "wiktionary_fr_all", "nopic", lang="fra"),
+    "wikipedia_fr_full": _item("Wikipedia (French, full text)", "📚",
+        "All French Wikipedia articles, without pictures.", "wikipedia_fr_all", "nopic", lang="fra"),
+    "wikibooks_fr": _item("Wikibooks (French)", "📓",
+        "Textbooks and study guides in French.", "wikibooks_fr_all", "maxi", lang="fra"),
+    "wikivoyage_fr": _item("Travel guide (French)", "🧭",
+        "Travel guide in French from Wikivoyage.", "wikivoyage_fr_all", "maxi", lang="fra"),
+    "phet_fr": _item("Science lab (French)", "🧪",
+        "Interactive science and maths simulations in French.", "phet_fr_all", None, lang="fra"),
+    "gutenberg_fr": _item("Project Gutenberg (French)", "📖",
+        "Classic books in French.", "gutenberg_fr_all", None, lang="fra"),
+    "wikipedia_de_top": _item("Wikipedia (German, top articles)", "📚",
+        "The most used German Wikipedia articles.", "wikipedia_de_top", "nopic", lang="deu"),
+    "wikipedia_de_mini": _item("Wikipedia (German, Mini)", "📚",
+        "All German Wikipedia articles, short introductions only.", "wikipedia_de_all", "mini", lang="deu"),
+    "klexikon_de": _item("Klexikon", "🧒",
+        "A German encyclopedia written for children.", "klexikon_de_all", "maxi", lang="deu"),
+    "wikipedia_de_medicine": _item("Medical encyclopedia (German)", "🩺",
+        "Health and medicine articles in German.", "wikipedia_de_medicine", "maxi", lang="deu"),
+    "wiktionary_de": _item("Dictionary (German)", "📔",
+        "German dictionary from Wiktionary.", "wiktionary_de_all", "nopic", lang="deu"),
+    "wikibooks_de": _item("Wikibooks (German)", "📓",
+        "Textbooks and study guides in German.", "wikibooks_de_all", "nopic", lang="deu"),
+    "wikivoyage_de": _item("Travel guide (German)", "🧭",
+        "Travel guide in German from Wikivoyage.", "wikivoyage_de_all", "maxi", lang="deu"),
+    "phet_de": _item("Science lab (German)", "🧪",
+        "Interactive science and maths simulations in German.", "phet_de_all", None, lang="deu"),
+    "gutenberg_de": _item("Project Gutenberg (German)", "📖",
+        "Classic books in German.", "gutenberg_de_all", None, lang="deu"),
+})
+
+# Which tile on the visitor's home page each item appears under.
+_SHELF_PREFIXES = (
+    ("wikivoyage", "travel"), ("wikibooks", "books"), ("gutenberg", "books"), ("medlineplus", "health"),
+    ("wikipedia_en_medicine", "health"), ("wikipedia_es_medicine", "health"),
+    ("wikipedia_fr_medicine", "health"), ("wikipedia_de_medicine", "health"),
+    ("phet", "science"), ("ted", "videos"), ("devdocs", "code"), ("freecodecamp", "code"),
+    ("project_euler", "code"),
+)
+
+
+def shelf_for(*names: str | None) -> str:
+    """
+    The shelf for a module, judged from whatever names it has: catalogue key,
+    Kiwix name or file name. Anything unrecognised is something to look up.
+    """
+    for name in names:
+        lowered = (name or "").lower().rsplit("/", 1)[-1]
+        for prefix, shelf in _SHELF_PREFIXES:
+            if lowered.startswith(prefix):
+                return shelf
+    return "lookup"
+
 
 # Last-known-good fallback, used only if the live OPDS lookup fails (e.g. no
 # internet at that moment, or the API changes shape). May go stale over time
@@ -380,6 +460,7 @@ LLM_CATALOGUE: dict[str, dict] = {
                         "middle ground if you want better answers but limited disk space.",
         "size":        2_725_547_235,
         "repo":        "microsoft/Phi-3-mini-4k-instruct-onnx",
+        "revision":    "5f5f794c1c23c9d5ee142af85df02a6cc52d6945",
         "subfolder":   "cpu_and_mobile/cpu-int4-rtn-block-32-acc-level-4",
         "files": [
             "added_tokens.json", "config.json", "configuration_phi3.py", "genai_config.json",
@@ -397,6 +478,7 @@ LLM_CATALOGUE: dict[str, dict] = {
                         "parameter count. Recommended default for most PCs (~5GB disk, 8GB+ RAM).",
         "size":        4_930_563_630,
         "repo":        "microsoft/Phi-4-mini-instruct-onnx",
+        "revision":    "fc04c8f93df696602fd9f300a30d1bf2e3081347",
         "subfolder":   "cpu_and_mobile/cpu-int4-rtn-block-32-acc-level-4",
         "files": [
             "added_tokens.json", "config.json", "configuration_phi3.py", "genai_config.json",
@@ -413,6 +495,7 @@ LLM_CATALOGUE: dict[str, dict] = {
                         "PC (16GB+ RAM) and is noticeably slower per reply.",
         "size":        9_285_363_032,
         "repo":        "microsoft/Phi-3-medium-4k-instruct-onnx-cpu",
+        "revision":    "165bf962a409d2fec064cc6bc82f1917afe9e7a8",
         "subfolder":   "cpu-int4-rtn-block-32-acc-level-4",
         "files": [
             "added_tokens.json", "config.json", "configuration_phi3.py", "genai_config.json",
@@ -423,59 +506,27 @@ LLM_CATALOGUE: dict[str, dict] = {
     },
 }
 
-# ── Offline maps (curated .mbtiles downloads) ────────────────────────────────
-# Built from Protomaps' free daily OpenStreetMap basemap build via
-# tools/build_map_packs.py (see that file for why there's no "whole
-# continent" option: a real continent at useful zoom is tens of GB, and no
-# free no-account service hosts ready continent-sized files the way Kiwix
-# does for ZIM content). Hosted on Google Drive rather than resolved live
-# like CATALOGUE, since there's no equivalent OPDS-style catalog for these -
-# the URLs below already carry Drive's "confirm=t" large-file bypass,
-# confirmed against every one of these six files (Range/resume, exact
-# Content-Length, no virus-scan interstitial) before being pasted in here.
+# ── Offline maps ─────────────────────────────────────────────────────────────
+# Every map is cut on demand from Protomaps' daily build (see
+# core/map_extract.py), so it is always recent and nothing needs hosting. The
+# world overview is the same thing with a box around the whole globe. "size"
+# is an estimate, shown before adding it.
 MAPS_CATALOGUE: dict[str, dict] = {
     "map_world_overview": {
         "name":        "Map: World (overview)",
         "emoji":       "🗺️",
         "description": "Low-detail whole-world map - country outlines and major borders, no street detail.",
-        "size":        47_063_040,
-        "url":         "https://drive.usercontent.google.com/download?id=175XC8PxwGaiP8OkIbh2y9raEBA9JOASY&export=download&confirm=t",
+        "size":        47_000_000,
+        "bbox":        (-180, -85, 180, 85),
+        "maxzoom":     6,
     },
-    "map_uk": {
-        "name":        "Map: United Kingdom",
-        "emoji":       "🗺️",
-        "description": "Offline vector map of the United Kingdom, roads and cities down to town level.",
-        "size":        360_099_840,
-        "url":         "https://drive.usercontent.google.com/download?id=1nhNDE4MUqbOeVz2rIpw830O1xwkbkq6r&export=download&confirm=t",
-    },
-    "map_japan": {
-        "name":        "Map: Japan",
-        "emoji":       "🗺️",
-        "description": "Offline vector map of Japan's main islands, roads and cities down to town level.",
-        "size":        439_545_856,
-        "url":         "https://drive.usercontent.google.com/download?id=19-a61dQ0OGf6s3nxuHfrIvooF1T-0rH9&export=download&confirm=t",
-    },
-    "map_germany": {
-        "name":        "Map: Germany",
-        "emoji":       "🗺️",
-        "description": "Offline vector map of Germany, roads and cities down to town level.",
-        "size":        886_685_696,
-        "url":         "https://drive.usercontent.google.com/download?id=1hhydSvmw80FjtXaWU8LOEQFxaQo9V-A7&export=download&confirm=t",
-    },
-    "map_france": {
-        "name":        "Map: France",
-        "emoji":       "🗺️",
-        "description": "Offline vector map of metropolitan France, roads and cities down to town level.",
-        "size":        1_132_564_480,
-        "url":         "https://drive.usercontent.google.com/download?id=1hMM5f4bU-YflgBzzd1T0w-rGNkV56C1W&export=download&confirm=t",
-    },
-    "map_usa": {
-        "name":        "Map: United States (contiguous)",
-        "emoji":       "🗺️",
-        "description": "Offline vector map of the contiguous United States, roads and cities down to town level.",
-        "size":        2_044_141_568,
-        "url":         "https://drive.usercontent.google.com/download?id=116LMKyRfj1Ms2LJFfHfLMhWi-nF53OIy&export=download&confirm=t",
-    },
+}
+
+# Names of the fixed country packs earlier versions offered, so a recovered
+# module still gets a readable name (see module_manager._reconstruct_manifest).
+RETIRED_MAP_NAMES = {
+    "map_uk": "Map: United Kingdom", "map_japan": "Map: Japan", "map_germany": "Map: Germany",
+    "map_france": "Map: France", "map_usa": "Map: United States (contiguous)",
 }
 
 
@@ -493,12 +544,83 @@ def llm_download_plan(key: str) -> tuple[list[dict], str]:
 
     entry = LLM_CATALOGUE[key]
     dest_dir = os.path.join(DOWNLOAD_DIR, key)
-    base_url = f"https://huggingface.co/{entry['repo']}/resolve/main/{entry['subfolder']}"
+    base_url = f"https://huggingface.co/{entry['repo']}/resolve/{entry['revision']}/{entry['subfolder']}"
     files = [
         {"url": f"{base_url}/{fname}", "dest": os.path.join(dest_dir, fname), "checksum": None}
         for fname in entry["files"]
     ]
     return files, dest_dir
+
+
+def fetch_kiwix_checksum(url: str, timeout: int = 20) -> str | None:
+    """
+    Kiwix publishes "<file>.sha256" next to every download. Returns
+    "sha256:<hex>", or None when there is no such file to compare against.
+    """
+    if ".kiwix.org/" not in url:
+        return None
+    try:
+        resp = requests.get(url + ".sha256", timeout=timeout)
+        resp.raise_for_status()
+        match = re.match(r"\s*([0-9a-fA-F]{64})\b", resp.text)
+    except Exception as exc:
+        logger.warning("No checksum for %s: %s", url, exc)
+        return None
+    return f"sha256:{match.group(1).lower()}" if match else None
+
+
+def add_llm_checksums(files: list[dict], key: str, timeout: int = 20) -> list[dict]:
+    """
+    Fills in each model file's checksum from the Hugging Face file list of the
+    pinned revision. Large files carry a sha256, small ones a git blob sha1.
+    Raises CatalogueError if the list can't be read, rather than installing a
+    model nobody has checked.
+    """
+    entry = LLM_CATALOGUE[key]
+    url = (f"https://huggingface.co/api/models/{entry['repo']}/tree/"
+           f"{entry['revision']}/{entry['subfolder']}")
+    try:
+        resp = requests.get(url, timeout=timeout)
+        resp.raise_for_status()
+        tree = {item["path"].rsplit("/", 1)[-1]: item for item in resp.json()}
+    except Exception as exc:
+        raise CatalogueError(f"Could not read the model's file list: {exc}") from exc
+
+    for f in files:
+        item = tree.get(os.path.basename(f["dest"]))
+        if item is None:
+            raise CatalogueError(f"The model file {os.path.basename(f['dest'])!r} is no longer published.")
+        lfs = item.get("lfs")
+        f["checksum"] = f"sha256:{lfs['oid']}" if lfs else f"gitsha1:{item['oid']}"
+        f["size"] = (lfs or item).get("size", 0)
+    return files
+
+
+def remove_duplicate_downloads(modules_dir: str, download_dir: str | None = None) -> int:
+    """
+    Earlier versions copied a finished download into its module folder and
+    kept the original, so each encyclopedia sat on disk twice. Deletes a
+    download only when an identical-size copy is installed. Returns the number
+    of bytes freed.
+    """
+    download_dir = download_dir or DOWNLOAD_DIR
+    if not os.path.isdir(download_dir):
+        return 0
+    freed = 0
+    for name in os.listdir(download_dir):
+        key, ext = os.path.splitext(name)
+        if ext not in (".zim", ".mbtiles"):
+            continue
+        original = os.path.join(download_dir, name)
+        installed = os.path.join(modules_dir, key, "content", name)
+        try:
+            size = os.path.getsize(original)
+            if os.path.isfile(installed) and os.path.getsize(installed) == size:
+                os.remove(original)
+                freed += size
+        except OSError as exc:
+            logger.warning("Could not remove duplicate download %s: %s", original, exc)
+    return freed
 
 
 def resolve_catalogue_entry(opds_name: str, opds_flavour: str | None = None,
@@ -542,7 +664,9 @@ def search_catalogue(query: str, lang: str = "eng", count: int = 20, timeout: in
     Returns a list of {"name", "flavour", "title", "summary", "language",
     "article_count", "url", "size"} dicts.
     """
-    params = {"q": query, "lang": lang, "count": count}
+    params = {"q": query, "count": count}
+    if lang:
+        params["lang"] = lang
     resp = requests.get(CATALOG_URL, params=params, timeout=timeout)
     resp.raise_for_status()
 
@@ -577,43 +701,50 @@ def search_catalogue(query: str, lang: str = "eng", count: int = 20, timeout: in
 # repeat page loads within that window are instant, while still refreshing
 # automatically often enough to catch a real newer Kiwix snapshot.
 _CATALOGUE_CACHE_TTL = 300  # seconds
-_catalogue_cache: dict | None = None
-_catalogue_cache_at: float = 0.0
+_catalogue_cache: dict[str, tuple[float, dict]] = {}
 
 
-def refresh_catalogue(force: bool = False) -> dict:
+def invalidate_catalogue():
+    """Forget cached addresses, after the catalogue itself has changed."""
+    _catalogue_cache.clear()
+
+
+def _resolve_item(key: str, item: dict) -> dict:
+    merged = dict(item)
+    try:
+        live = resolve_catalogue_entry(
+            item["opds_name"], item.get("opds_flavour"), lang=item.get("lang", "eng")
+        )
+        merged["url"] = live["url"]
+        merged["size"] = live["size"]
+        merged["live"] = True
+    except Exception as exc:
+        merged["url"] = _FALLBACK_URLS.get(key)
+        merged["size"] = 0
+        merged["live"] = False
+        merged["error"] = str(exc)
+    merged["dest"] = os.path.join(DOWNLOAD_DIR, f"{key}.zim")
+    return merged
+
+
+def refresh_catalogue(force: bool = False, keys: list[str] | None = None) -> dict:
     """
-    Returns CATALOGUE merged with a live-resolved url/size per entry, falling
-    back to the last-known-good static URL (with unknown size) if the live
-    lookup fails for a given item. Cached for _CATALOGUE_CACHE_TTL seconds;
-    pass force=True to bypass the cache and re-resolve every entry live.
+    Returns CATALOGUE entries (all, or just `keys`) merged with a live-resolved
+    url/size, falling back to the last-known-good static URL (with unknown
+    size) if the live lookup fails. Each result is cached for
+    _CATALOGUE_CACHE_TTL seconds; pass force=True to look everything up again.
     """
-    global _catalogue_cache, _catalogue_cache_at
+    wanted = [k for k in (CATALOGUE if keys is None else keys) if k in CATALOGUE]
     now = time.monotonic()
-    if not force and _catalogue_cache is not None and (now - _catalogue_cache_at) < _CATALOGUE_CACHE_TTL:
-        return _catalogue_cache
-
-    resolved = {}
-    for key, item in CATALOGUE.items():
-        merged = dict(item)
-        try:
-            live = resolve_catalogue_entry(
-                item["opds_name"], item.get("opds_flavour"), lang=item.get("lang", "eng")
-            )
-            merged["url"] = live["url"]
-            merged["size"] = live["size"]
-            merged["live"] = True
-        except Exception as exc:
-            merged["url"] = _FALLBACK_URLS.get(key)
-            merged["size"] = 0
-            merged["live"] = False
-            merged["error"] = str(exc)
-        merged["dest"] = os.path.join(DOWNLOAD_DIR, f"{key}.zim")
-        resolved[key] = merged
-
-    _catalogue_cache = resolved
-    _catalogue_cache_at = now
-    return resolved
+    missing = [
+        k for k in wanted
+        if force or k not in _catalogue_cache or now - _catalogue_cache[k][0] >= _CATALOGUE_CACHE_TTL
+    ]
+    if missing:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for key, merged in zip(missing, pool.map(lambda k: _resolve_item(k, CATALOGUE[k]), missing)):
+                _catalogue_cache[key] = (now, merged)
+    return {k: _catalogue_cache[k][1] for k in wanted}
 
 
 def _find_acquisition_link(entry) -> ET.Element | None:
@@ -655,46 +786,64 @@ class Downloader:
 
     def download(
         self,
-        url:          str,
-        dest:         str,
-        progress_cb:  Callable[[float, float], None] | None = None,
-        done_cb:      Callable[[bool, str], None] | None    = None,
-        checksum:     str | None                            = None,
+        url:           str,
+        dest:          str,
+        progress_cb:   Callable[[float, float], None] | None = None,
+        done_cb:       Callable[[bool, str], None] | None    = None,
+        checksum:      str | None                            = None,
         cancel_event=None,
+        expected_size: int = 0,
     ):
+        """
+        `checksum` is "sha256:<hex>", "gitsha1:<hex>" or a bare sha256.
+        `expected_size` rejects a file of any other length, for sources that
+        publish no checksum.
+        """
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         part_file = dest + ".part"
+        source_file = part_file + ".url"
+
+        def fail(message):
+            if done_cb:
+                done_cb(False, dest, message)
 
         try:
+            # A partial file may only be continued from the address that made
+            # it. Kiwix publishes new snapshots under new names, and appending
+            # the new file to half of the old one produced a broken file.
+            if os.path.exists(part_file) and _read_text(source_file) != url:
+                os.remove(part_file)
             existing = os.path.getsize(part_file) if os.path.exists(part_file) else 0
-            headers  = {"Range": f"bytes={existing}-"} if existing else {}
+            with open(source_file, "w", encoding="utf-8") as f:
+                f.write(url)
 
+            headers = {"Range": f"bytes={existing}-"} if existing else {}
             with requests.get(url, headers=headers, stream=True, timeout=30) as r:
+                if existing and getattr(r, "status_code", None) == 416:
+                    # The partial file is as long as, or longer than, the source.
+                    os.remove(part_file)
+                    return self.download(url, dest, progress_cb, done_cb, checksum,
+                                         cancel_event, expected_size)
                 r.raise_for_status()
 
-                if r.headers.get("Content-Range"):
-                    total = int(r.headers["Content-Range"].split("/")[-1])
+                content_range = r.headers.get("Content-Range")
+                if existing and not content_range:
+                    existing = 0  # the server ignored Range and is sending it all
+                if content_range:
+                    total = int(content_range.split("/")[-1])
                 else:
-                    total = int(r.headers.get("Content-Length", 0)) + existing
+                    total = int(r.headers.get("Content-Length", 0))
 
-                mode = "ab" if existing else "wb"
+                _require_free_space(os.path.dirname(dest), total - existing)
 
-                import time
                 downloaded = existing
                 t0         = time.time()
-
-                with open(part_file, mode) as f:
+                with open(part_file, "ab" if existing else "wb") as f:
                     for chunk in r.iter_content(chunk_size=1024 * 256):
                         if cancel_event is not None and cancel_event.is_set():
-                            # The .part file is left in place, same as any
-                            # other interrupted download - a later retry of
-                            # the same URL/dest resumes from here rather
-                            # than starting over, exactly like the existing
-                            # disk-full/network-drop failure path already
-                            # does below.
-                            if done_cb:
-                                done_cb(False, dest, "Cancelled")
-                            return
+                            # The .part file stays, so a retry of the same
+                            # address resumes from here.
+                            return fail("Cancelled")
                         if not chunk:
                             continue
                         f.write(chunk)
@@ -706,26 +855,24 @@ class Downloader:
                         if progress_cb:
                             progress_cb(min(pct, 100), speed_kbps)
 
-            if checksum:
-                if not _verify_sha256(part_file, checksum):
-                    os.remove(part_file)
-                    if done_cb:
-                        done_cb(False, dest, "Downloaded file failed checksum verification "
-                                             "- it may be corrupted. Try downloading again.")
-                    return
+            if total and downloaded < total:
+                return fail("The download stopped early. Press Retry to continue it.")
 
-            if os.path.exists(dest):
-                os.remove(dest)
-            os.rename(part_file, dest)
+            wrong_size = expected_size and downloaded != expected_size
+            if wrong_size or (checksum and not verify_checksum(part_file, checksum)):
+                os.remove(part_file)
+                _remove_quietly(source_file)
+                return fail("Downloaded file failed checksum verification "
+                            "- it may be corrupted. Try downloading again.")
 
+            os.replace(part_file, dest)
+            _remove_quietly(source_file)
             if done_cb:
                 done_cb(True, dest)
 
         except Exception as exc:
-            message = _friendly_error(exc)
             logger.error("Error downloading %s: %s", url, exc)
-            if done_cb:
-                done_cb(False, dest, message)
+            fail(_friendly_error(exc))
 
     def download_set(
         self,
@@ -762,6 +909,11 @@ class Downloader:
                     file_failed.append(True)
                     file_error.append(error)
 
+            # A retry after a failure keeps the files that already check out.
+            if f.get("checksum") and os.path.isfile(f["dest"]) and verify_checksum(f["dest"], f["checksum"]):
+                file_progress(100, 0)
+                continue
+
             self.download(f["url"], f["dest"], file_progress, file_done, f.get("checksum"), cancel_event)
 
             if file_failed:
@@ -791,9 +943,40 @@ def _friendly_error(exc: Exception) -> str:
     return str(exc)
 
 
-def _verify_sha256(path: str, expected: str) -> bool:
-    sha = hashlib.sha256()
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _remove_quietly(path: str):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+_SPACE_MARGIN = 100 * 1024 * 1024
+
+
+def _require_free_space(folder: str, needed: int):
+    """Fail before downloading for an hour, not after."""
+    if needed <= 0:
+        return
+    free = shutil.disk_usage(folder).free
+    if needed + _SPACE_MARGIN > free:
+        raise OSError(errno.ENOSPC, "not enough space")
+
+
+def verify_checksum(path: str, expected: str) -> bool:
+    kind, _, digest = expected.rpartition(":")
+    if kind == "gitsha1":
+        sha = hashlib.sha1(f"blob {os.path.getsize(path)}\0".encode())
+    else:
+        sha = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1024 * 1024), b""):
             sha.update(block)
-    return sha.hexdigest().lower() == expected.lower()
+    return sha.hexdigest().lower() == digest.lower()

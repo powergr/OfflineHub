@@ -16,6 +16,7 @@ real model (Qwen2.5-0.5B-Instruct, genai int4 build):
 
 import json
 import os
+import re
 import threading
 import time
 from typing import Iterator
@@ -63,6 +64,38 @@ DEFAULT_MAX_TOKENS = 4096
 # model in the catalogue rather than assuming the largest.
 _FALLBACK_CONTEXT_LENGTH = 4096
 
+# onnxruntime-genai keeps Python's global lock while it reads the prompt, so
+# every other request waits. Measured with 801 tokens on a real model: 9.6s
+# frozen when read in one go, 0.5s in pieces of 32, with the same answer.
+_PREFILL_CHUNK = 32
+
+# Small models sometimes carry on past their answer: with questions they made
+# up ("### Follow-up Question 1"), or by copying the excerpts they were given,
+# labels and all. The reply is cut where that starts.
+_SELF_TALK = re.compile(
+    r"\n\s*(?:#{2,}\s*(?:Follow|Question|Instruction|Exercise|Solution|Input|Response)"
+    r'|\[From [^\]\n]*: "'
+    r"|\(Note: The assistant)", re.IGNORECASE)
+# The end of a reply that could still turn into the above, so not sent yet.
+_MAYBE_SELF_TALK = re.compile(r'\n\s*(?:#+\s*[A-Za-z-]{0,11}|\[[^\]\n"]{0,60}"?|\([A-Za-z :]{0,19})?$')
+
+
+def _until_self_talk(pieces: Iterator[str]) -> Iterator[str]:
+    """Passes a reply through, stopping before invented follow-up sections."""
+    text, sent = "", 0
+    for piece in pieces:
+        text += piece
+        found = _SELF_TALK.search(text)
+        cut = found or _MAYBE_SELF_TALK.search(text)
+        end = cut.start() if cut else len(text)
+        if end > sent:
+            yield text[sent:end]
+            sent = end
+        if found:
+            return
+    if len(text) > sent:
+        yield text[sent:]
+
 
 class _TicketQueue:
     """
@@ -92,6 +125,11 @@ class _TicketQueue:
         with self._state_lock:
             return ticket - self._serving
 
+    def pending(self) -> bool:
+        """True while anyone is being answered or waiting to be."""
+        with self._state_lock:
+            return self._next_ticket != self._serving
+
     def done(self):
         with self._state_lock:
             self._serving += 1
@@ -105,6 +143,10 @@ class LLMEngine:
         self._tokenizer = None
         self._context_length = _FALLBACK_CONTEXT_LENGTH
         self._queue = _TicketQueue()
+
+    @property
+    def busy(self) -> bool:
+        return self._queue.pending()
 
     def load(self):
         if self._model is not None:
@@ -201,15 +243,18 @@ class LLMEngine:
             )
 
             generator = og.Generator(self._model, params)
-            generator.append_tokens(input_tokens)
-            stream = self._tokenizer.create_stream()
-
-            while not generator.is_done():
-                generator.generate_next_token()
-                token = generator.get_next_tokens()[0]
-                yield stream.decode(token)
+            for start in range(0, len(input_tokens), _PREFILL_CHUNK):
+                generator.append_tokens(input_tokens[start:start + _PREFILL_CHUNK])
+                time.sleep(0.01)  # let other requests run
+            yield from _until_self_talk(self._decode(generator))
         finally:
             self._queue.done()
+
+    def _decode(self, generator) -> Iterator[str]:
+        stream = self._tokenizer.create_stream()
+        while not generator.is_done():
+            generator.generate_next_token()
+            yield stream.decode(generator.get_next_tokens()[0])
 
     def _build_input_tokens(self, system_prompt: str, history: list[dict],
                              prompt: str, effective_max_tokens: int,
@@ -263,9 +308,10 @@ class LLMEngine:
             "",
             "You have access to the following excerpts from the offline "
             "encyclopedia installed on this computer. If an excerpt helps "
-            "answer the student's question, use it and mention which "
-            "source it's from. If none of them are relevant to the "
-            "question, ignore them completely and answer normally.",
+            "answer the student's question, use its facts in your own words "
+            "and name the source. Never copy an excerpt or its label. If none "
+            "of them are relevant to the question, ignore them completely and "
+            "answer normally. Answer once, then stop.",
         ]
         for item in context:
             parts.append(f'\n[From {item["module_name"]}: "{item["title"]}"]\n{item["snippet"]}')

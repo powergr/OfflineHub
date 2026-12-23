@@ -1,0 +1,7 @@
+<script>
+  window.T = {{ {
+    'sizeUnknown': t('content.size_unknown'), 'failed': t('content.request_failed'),
+    'added': t('content.added'), 'waiting': t('content.waiting'), 'cancel': t('common.cancel')
+  } | tojson }};
+</script>
+<script src="{{ url_for('static', filename='admin.js') }}"></script>

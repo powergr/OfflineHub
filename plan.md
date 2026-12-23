@@ -1,5 +1,8 @@
 # OfflineHub Roadmap
 
+The product was simplified in 0.3.2. See [new_plan.md](new_plan.md) for the
+current direction and what is still to check. Some items below are older.
+
 ---
 
 ## Phase 1: Reliability for real deployments

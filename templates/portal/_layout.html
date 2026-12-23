@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="{{ current_lang }}">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{% block title %}{{ t('app.brand_full') }}{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+    <script>
+      // Applied before the page is drawn, so the text does not jump.
+      try { if (localStorage.getItem("bigText") === "1") document.documentElement.classList.add("big-text"); } catch (e) {}
+    </script>
+    {% block head %}{% endblock %}
+  </head>
+  <body>
+    <div class="topbar">
+      <a class="brand" href="/">📚 {{ t('app.brand_short') }}</a>
+      <span class="spacer"></span>
+      <button type="button" class="secondary" id="text-size" title="{{ t('visitor.bigger_text') }}" aria-label="{{ t('visitor.bigger_text') }}">A / A+</button>
+      <select id="lang-pick" aria-label="{{ t('settings.language') }}">
+        {% for code, label in supported_languages.items() %}
+        <option value="{{ code }}" {{ "selected" if code == current_lang }}>{{ label }}</option>
+        {% endfor %}
+      </select>
+    </div>
+
+    <div class="wrap">
+      {% include "admin/_flashes.html" %}
+      {% block content %}{% endblock %}
+    </div>
+
+    <footer class="page-foot">
+      <span>{{ t('portal.running_locally') }}. {{ t('portal.no_data_leaves') }}</span>
+      <a href="/teacher/">{{ t('visitor.teacher_link') }}</a>
+      <a href="/admin/">{{ t('visitor.staff_link') }}</a>
+      <span>v{{ app_version }}</span>
+    </footer>
+
+    <script>
+      document.getElementById("text-size").addEventListener("click", () => {
+        const big = document.documentElement.classList.toggle("big-text");
+        try { localStorage.setItem("bigText", big ? "1" : "0"); } catch (e) {}
+      });
+      document.getElementById("lang-pick").addEventListener("change", (e) => {
+        const back = encodeURIComponent(location.pathname + location.search);
+        location.href = `/lang/${e.target.value}?next=${back}`;
+      });
+    </script>
+    {% block scripts %}{% endblock %}
+  </body>
+</html>

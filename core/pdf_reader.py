@@ -60,5 +60,20 @@ class PdfReader:
                 break
         return results
 
+    def search_terms(self, terms: set[str], max_results: int = 2) -> list[tuple[int, str]]:
+        """
+        Pages that mention the most of `terms`, best first. A question is
+        never found word for word, so the helper searches by its key words.
+        """
+        scored = []
+        for i, text in enumerate(self._pages_text):
+            lowered = text.lower()
+            hits = [lowered.find(t) for t in terms]
+            hits = [h for h in hits if h != -1]
+            if len(hits) >= min(2, len(terms)) and hits:
+                start = max(0, min(hits) - _SNIPPET_RADIUS)
+                scored.append((-len(hits), i + 1, " ".join(text[start:start + 500].split())))
+        return [(page, snippet) for _score, page, snippet in sorted(scored)[:max_results]]
+
     def close(self):
         self._pages_text = []

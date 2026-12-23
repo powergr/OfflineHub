@@ -15,13 +15,10 @@ import time
 import webbrowser
 
 from core.logging_setup import setup_logging
+from core.paths import BASE_DIR, CONFIG_PATH, MODULES_DIR
 from core.version import get_version
 
 logger = logging.getLogger(__name__)
-
-BASE_DIR    = r"C:\OfflineHub"
-MODULES_DIR = os.path.join(BASE_DIR, "modules")
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 
 for d in (BASE_DIR, MODULES_DIR):
     os.makedirs(d, exist_ok=True)
@@ -41,6 +38,15 @@ DEFAULT_CONFIG = {
     "portal_port": 8000,
     "autostart": False,
     "modules": {},
+    # How people reach this PC: its own "hotspot", a "router", or a "wifi"
+    # network that is already there.
+    "connect_mode": "hotspot",
+    "router_wifi": {"ssid": "", "password": ""},
+    "teacher_pin_hash": "",
+    "teacher_pin_salt": "",
+    "helper_audience": "everyone",
+    "country": "",
+    "people": "few",
 }
 
 
@@ -135,7 +141,7 @@ def _build_tray(config: dict, server, hotspot_mgr, registry, tile_server):
         server.shutdown()
 
     menu = pystray.Menu(
-        pystray.MenuItem("Open Portal", open_portal, default=True),
+        pystray.MenuItem("Open Library", open_portal, default=True),
         pystray.MenuItem("Open Admin", open_admin),
         pystray.MenuItem("Quit", quit_app),
     )
@@ -163,9 +169,15 @@ def main():
     from werkzeug.serving import make_server
 
     from core.app_factory import create_app
+    from core.downloader import remove_duplicate_downloads
 
     config = load_config()
     app = create_app(config, save_config)
+
+    freed = remove_duplicate_downloads(MODULES_DIR)
+    if freed:
+        logger.info("Removed duplicate downloads, freeing %.1f GB", freed / 1024 ** 3)
+    app.config["UPDATES"].start()  # looks for newer content, never downloads it
 
     if config["hotspot"].get("enabled"):
         threading.Thread(target=app.config["HOTSPOT_MGR"].start, daemon=True).start()

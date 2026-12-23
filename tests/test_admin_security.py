@@ -10,7 +10,7 @@ codebase security review:
      checks (not just during first-run), letting anyone reset the admin
      password and hotspot credentials at any time with zero credentials.
   2. No CSRF protection existed anywhere - every state-changing admin POST
-     (modules/remove, modules/install, settings, hotspot) trusted the
+     (modules/remove, modules/install, settings, connect) trusted the
      session cookie alone.
 """
 
@@ -151,7 +151,7 @@ def test_state_changing_post_rejected_without_csrf_token(isolated_dirs, tmp_path
     app, cfg = _make_app(isolated_dirs, tmp_path, monkeypatch)
     client = _authed_client(app)
 
-    resp = client.post("/admin/services/unload", data={"folder": "whatever"})
+    resp = client.post("/admin/teacher-pin", data={"folder": "whatever"})
     assert resp.status_code == 403
 
 
@@ -160,7 +160,7 @@ def test_state_changing_post_accepted_with_correct_csrf_token(isolated_dirs, tmp
     client = _authed_client(app)
     token = _csrf_token_for(client)
 
-    resp = client.post("/admin/services/unload", data={"folder": "whatever", "csrf_token": token})
+    resp = client.post("/admin/teacher-pin", data={"folder": "whatever", "csrf_token": token})
     assert resp.status_code == 302  # normal redirect-after-POST, not 403
 
 
@@ -169,14 +169,14 @@ def test_state_changing_post_rejected_with_wrong_csrf_token(isolated_dirs, tmp_p
     client = _authed_client(app)
     _csrf_token_for(client)  # seed a real token in the session
 
-    resp = client.post("/admin/services/unload", data={"folder": "whatever", "csrf_token": "not-the-real-token"})
+    resp = client.post("/admin/teacher-pin", data={"folder": "whatever", "csrf_token": "not-the-real-token"})
     assert resp.status_code == 403
 
 
 def test_get_requests_are_never_csrf_checked(isolated_dirs, tmp_path, monkeypatch):
     app, cfg = _make_app(isolated_dirs, tmp_path, monkeypatch)
     client = _authed_client(app)
-    resp = client.get("/admin/modules")
+    resp = client.get("/admin/content")
     assert resp.status_code == 200
 
 

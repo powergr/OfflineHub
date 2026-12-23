@@ -79,6 +79,8 @@ def test_download_resumes_with_range_header(downloader, tmp_path):
     part = dest + ".part"
     with open(part, "wb") as f:
         f.write(b"already-here-")  # 13 bytes already downloaded
+    with open(part + ".url", "w", encoding="utf-8") as f:
+        f.write("http://example.test/file.zim")  # same address as before
 
     rest = b"rest-of-file"
     captured_headers = {}

@@ -19,10 +19,10 @@ import logging
 import os
 import threading
 
+from core.paths import STATS_PATH
+
 logger = logging.getLogger(__name__)
 
-BASE_DIR = r"C:\OfflineHub"
-STATS_PATH = os.path.join(BASE_DIR, "usage_stats.json")
 
 
 class UsageTracker:

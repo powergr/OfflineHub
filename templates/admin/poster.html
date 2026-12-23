@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="{{ current_lang }}">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>{{ t('poster.title') }}</title>
+    <style>
+      body { font-family: system-ui, "Segoe UI", sans-serif; color: #000; background: #fff; margin: 0; padding: 24px; text-align: center; }
+      h1 { font-size: 34px; margin: 0 0 24px; }
+      .steps { display: flex; gap: 40px; justify-content: center; flex-wrap: wrap; }
+      .step { width: 300px; }
+      .step h2 { font-size: 22px; }
+      .step svg { width: 260px; height: 260px; }
+      .big { font-size: 22px; font-weight: 700; word-break: break-all; }
+      button { padding: 10px 22px; font-size: 15px; margin-top: 28px; cursor: pointer; }
+      @media print { button { display: none; } }
+    </style>
+  </head>
+  <body>
+    <h1>📚 {{ t('poster.heading') }}</h1>
+    <div class="steps">
+      {% if connection.ssid %}
+      <div class="step">
+        <h2>1. {{ t('poster.join_wifi') }}</h2>
+        {% if wifi_qr %}{{ wifi_qr | safe }}{% endif %}
+        <p>{{ t('hotspot.ssid_label') }}</p>
+        <p class="big">{{ connection.ssid }}</p>
+        {% if connection.password %}<p>{{ t('common.password') }}</p><p class="big">{{ connection.password }}</p>{% endif %}
+      </div>
+      {% endif %}
+      <div class="step">
+        <h2>{{ '2. ' if connection.ssid }}{{ t('poster.open_library') }}</h2>
+        {% if url_qr %}{{ url_qr | safe }}{% endif %}
+        <p>{{ t('poster.or_type') }}</p>
+        <p class="big">{{ connection.url }}</p>
+      </div>
+    </div>
+    <button type="button" onclick="window.print()">{{ t('poster.print') }}</button>
+  </body>
+</html>

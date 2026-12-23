@@ -468,3 +468,42 @@ def test_load_passes_a_config_object_to_model_not_a_raw_path(monkeypatch):
     assert received["tokenizer_model"] == "the-model"
     assert e._model == "the-model"
     assert e._context_length == 12345
+
+
+@pytest.mark.parametrize("pieces,expected", [
+    (["A volcano ", "erupts.", "\n", "\n\n###", " Follow", "-up Question 1", "\nWhy?"], "A volcano erupts."),
+    (["Fine.", "\n## Instruction 2: write", " more"], "Fine."),
+    (["Steps:", "\n", "- one", "\n", "\n### Tips", "\nrest"], "Steps:\n- one\n\n### Tips\nrest"),
+    (["Line one.", "\n", "Line two.", "\n"], "Line one.\nLine two.\n"),
+    (["C", "# is a language."], "C# is a language."),
+    (["It erupts.", "\n\n[", "From Wikivoyage", ': "Volcano"]', "\nVolcano"], "It erupts."),
+    (["It erupts.", "\n", "[From the library]"], "It erupts.\n[From the library]"),
+    (["A list:", "\n[1] first"], "A list:\n[1] first"),
+    (["Hello!", "\n\n(", "Note", ": The", " assistant should wait.)"], "Hello!"),
+    (["Water boils.", "\n(Note: at sea level.)"], "Water boils.\n(Note: at sea level.)"),
+])
+def test_reply_stops_before_made_up_follow_ups(pieces, expected):
+    from core.llm_engine import _until_self_talk
+
+    assert "".join(_until_self_talk(iter(pieces))) == expected
+
+
+def test_long_prompts_are_read_in_pieces(monkeypatch):
+    import core.llm_engine as llm_engine
+
+    fed = []
+
+    class Generator(_FakeGenerator):
+        def append_tokens(self, tokens):
+            fed.append(len(tokens))
+
+    class OG(_FakeOG):
+        def Generator(self, model, params):
+            return Generator(["ok"])
+
+    monkeypatch.setattr(llm_engine, "og", OG([]))
+    engine = llm_engine.LLMEngine(model_dir="unused")
+    engine._model, engine._tokenizer = object(), FakeTokenizer()
+    monkeypatch.setattr(engine, "_build_input_tokens", lambda *a: list(range(100)))
+    assert list(engine.generate_stream("hi")) == ["ok"]
+    assert fed == [32, 32, 32, 4]

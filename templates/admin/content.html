@@ -1,0 +1,303 @@
+{% extends "admin/base.html" %}
+{% block title %}{{ t('nav.content') }}{% endblock %}
+{% block content %}
+<div class="page-header">
+  <div>
+    <h1>📚 {{ t('nav.content') }}</h1>
+    <p class="sub">{{ t('content.subtitle') }}</p>
+  </div>
+  <span class="muted">{{ t('content.free_space', size=free_bytes | size) }}</span>
+</div>
+
+{% include "admin/_jobs.html" %}
+
+{% if welcome %}
+<div class="card" style="border-color: var(--accent); margin-bottom: 18px;">
+  <div class="section-title" style="margin-top:0">{{ t('content.welcome_title') }}</div>
+  <p>{{ t('content.welcome_body') }}</p>
+  <button type="button" id="welcome-add" style="margin-top: 14px;" disabled>{{ t('common.loading') }}</button>
+</div>
+{% endif %}
+
+<div class="section-title">{{ t('content.collections') }}</div>
+<div class="grid" id="collections"><p class="muted">{{ t('common.loading') }}</p></div>
+
+<div class="section-title">{{ t('content.maps') }}</div>
+<div class="card">
+  <p class="muted">{{ t('content.maps_desc') }}</p>
+  <label for="country">{{ t('content.country') }}</label>
+  <div class="inline">
+    <select id="country"><option value="">{{ t('common.loading') }}</option></select>
+    <button type="button" id="add-country">{{ t('content.add_map') }}</button>
+  </div>
+  <p class="muted" id="country-note" style="margin-top: 8px;"></p>
+  {% for key, item in maps_catalogue.items() %}
+    {% if key not in installed_keys %}
+    <button type="button" class="secondary" style="margin-top: 12px;" data-post="{{ url_for('admin.download_map') }}" data-body='{{ {"key": key} | tojson }}'>{{ t('content.add_world_map', size=item.size | size) }}</button>
+      <p class="muted">{{ t('content.country_note', size=item.size | size, minutes=world_minutes) }}</p>
+    {% endif %}
+  {% endfor %}
+</div>
+
+<div class="section-title">{{ t('content.on_this_pc') }}</div>
+<div class="card">
+  {% if not installed %}<p class="muted">{{ t('content.nothing_yet') }}</p>{% endif %}
+  {% for m in installed %}
+  <div class="row">
+    <div style="flex:1">
+      <strong>{{ m.data.emoji }} {{ m.data.name }}</strong>
+      {% if m.status == 'error' %}<span class="badge badge-error">{{ t('content.broken') }}</span>{% endif %}
+      <div class="muted">{{ m.size | size }} · {{ t('modules.opens_count', count=m.opens) }}</div>
+    </div>
+    {% if m.outdated %}<button type="button" data-post="{{ url_for('admin.download_update') }}" data-body='{{ {"key": m.key} | tojson }}' data-confirm="{{ t('content.confirm_update', name=m.data.name) }}">{{ t('common.update') }}</button>{% endif %}
+    <form method="post" action="{{ url_for('admin.modules_remove') }}" onsubmit="return confirm({{ t('modules.confirm_remove', name=m.data.name) | tojson | forceescape }});">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      <input type="hidden" name="folder" value="{{ m.key }}" />
+      <button type="submit" class="danger">{{ t('common.remove') }}</button>
+    </form>
+  </div>
+  {% endfor %}
+</div>
+
+<div class="section-title">{{ t('content.own_files') }}</div>
+<div class="card">
+  <p class="muted">{{ t('content.own_files_desc') }}</p>
+  <label id="drop" class="drop">
+    <input type="file" id="files" multiple accept=".zim,.mbtiles,.pdf,.zip" hidden />
+    <span>{{ t('content.drop_here') }}</span>
+  </label>
+  <p class="muted" id="upload-status"></p>
+  <form method="post" action="{{ url_for('admin.modules_install') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+    <label for="filepath">{{ t('modules.filepath_label') }}</label>
+    <div class="inline">
+      <input type="text" id="filepath" name="filepath" placeholder="C:\Downloads\my_library.zim" />
+      <button type="submit" class="secondary">{{ t('common.install') }}</button>
+    </div>
+  </form>
+</div>
+
+<div class="section-title">{{ t('content.helper') }}</div>
+<div class="card">
+  <p class="muted">{{ t('content.helper_desc') }}</p>
+  {% if helper_installed %}
+  <form method="post" action="{{ url_for('admin.assistant_audience') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+    <label for="audience">{{ t('content.helper_who') }}</label>
+    <div class="inline">
+      <select id="audience" name="audience">
+        {% for value in ('everyone', 'teachers', 'off') %}
+        <option value="{{ value }}" {{ 'selected' if config.get('helper_audience', 'everyone') == value }}>{{ t('content.audience_' ~ value) }}</option>
+        {% endfor %}
+      </select>
+      <button type="submit">{{ t('common.save') }}</button>
+    </div>
+  </form>
+  {% else %}
+  <button type="button" style="margin-top: 14px;" data-post="{{ url_for('admin.assistant_install') }}" data-confirm="{{ t('content.helper_confirm') }}">{{ t('content.helper_install') }}</button>
+  {% endif %}
+</div>
+
+<details class="card" style="margin-top: 28px;">
+  <summary>{{ t('content.advanced') }}</summary>
+
+  <div class="section-title">{{ t('content.single_items') }}</div>
+  {% for key, item in catalogue %}
+  <div class="row">
+    <div style="flex:1"><strong>{{ item.emoji }} {{ item.name }}</strong><div class="muted">{{ item.description }}</div></div>
+    {% if key in installed_keys %}<span class="badge badge-ready">{{ t('common.installed') }}</span>
+    {% else %}<button type="button" class="secondary" data-post="{{ url_for('admin.download_quickstart') }}" data-body='{{ {"key": key} | tojson }}'>{{ t('content.add') }}</button>{% endif %}
+  </div>
+  {% endfor %}
+
+  <div class="section-title">{{ t('content.search_kiwix') }}</div>
+  <p class="muted">{{ t('content.search_kiwix_desc') }}</p>
+  <form id="kiwix-form" class="inline" style="margin-top: 10px;">
+    <input type="text" id="kiwix-q" placeholder="{{ t('content.search_kiwix_hint') }}" />
+    <select id="kiwix-lang" aria-label="{{ t('content.search_language') }}" style="width: auto;">
+      {% for code, name in [('eng', 'English'), ('spa', 'Español'), ('fra', 'Français'), ('deu', 'Deutsch'), ('', t('content.search_any_language'))] %}
+      <option value="{{ code }}" {{ 'selected' if code == search_lang }}>{{ name }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">{{ t('common.search') }}</button>
+  </form>
+  <div id="kiwix-results"></div>
+
+  <div class="section-title">{{ t('content.choose_model') }}</div>
+  <button type="button" class="secondary" id="bench">{{ t('content.check_pc') }}</button>
+  <p class="muted" id="bench-result" style="margin-top: 8px;"></p>
+  {% for key, item in llm_catalogue.items() %}
+  <div class="row">
+    <div style="flex:1"><strong>{{ item.emoji }} {{ item.name }}</strong><div class="muted">{{ item.description }}</div></div>
+    {% if key in installed_keys %}<span class="badge badge-ready">{{ t('common.installed') }}</span>
+    {% else %}<button type="button" class="secondary" data-post="{{ url_for('admin.download_llm') }}" data-body='{{ {"key": key} | tojson }}'>{{ t('content.add') }}</button>{% endif %}
+  </div>
+  {% endfor %}
+
+  <div class="section-title">{{ t('content.usb_title') }}</div>
+  <p class="muted">{{ t('content.usb_desc') }}</p>
+  <label for="usb-folder">{{ t('content.usb_folder') }}</label>
+  <div class="inline">
+    <input type="text" id="usb-folder" placeholder="E:\" />
+    <button type="button" class="secondary" data-usb="{{ url_for('admin.transfer_export') }}">{{ t('content.usb_export') }}</button>
+    <button type="button" class="secondary" data-usb="{{ url_for('admin.transfer_import') }}">{{ t('content.usb_import') }}</button>
+  </div>
+</details>
+
+<style>
+  .inline { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .inline input, .inline select { flex: 1; min-width: 200px; width: auto; }
+  .drop { display: block; border: 2px dashed var(--border); border-radius: var(--radius); padding: 30px; text-align: center; cursor: pointer; font-size: 14px; }
+  .drop.over { border-color: var(--accent2); background: var(--surface2); }
+  summary { cursor: pointer; font-weight: 700; }
+</style>
+{% endblock %}
+{% block scripts %}
+{% include "admin/_scripts.html" %}
+<script>
+  const COUNTRY = {{ config.get('country', '') | tojson }};
+  const C = {{ {
+    'essentials': t('content.tier_essentials'), 'essentials_desc': t('content.tier_essentials_desc'),
+    'full': t('content.tier_full'), 'full_desc': t('content.tier_full_desc'),
+    'add': t('content.add_collection'), 'done': t('content.collection_done'), 'full_disk': t('content.not_enough_space'),
+    'country_pick': t('content.country_pick'), 'country_note': t('content.country_note', size='__S__', minutes='__M__'),
+    'installed': t('common.installed'), 'welcome_add': t('content.welcome_add'), 'welcome_add_map': t('content.welcome_add_map'),
+    'uploading': t('content.uploading', name='__N__'), 'upload_done': t('content.upload_done'),
+    'none': t('download_panel.no_results'), 'searching': t('download_panel.searching'), 'add_one': t('content.add'),
+    'bench_running': t('download_panel.bench_running'), 'recommended': t('download_panel.bench_recommended'),
+    'bench_none': t('download_panel.bench_none'), 'score': t('download_panel.bench_score'),
+    'models': llm_names
+  } | tojson }};
+
+  // ── Ready-made collections ──
+  let countries = [];
+  async function loadCollections() {
+    const box = document.getElementById("collections");
+    const data = await (await fetch("{{ url_for('admin.collections') }}")).json();
+    box.innerHTML = Object.entries(data.collections).map(([tier, c]) => `
+      <div class="card">
+        <div class="section-title" style="margin-top:0">${escapeHTML(C[tier])}</div>
+        <p class="muted">${escapeHTML(C[tier + "_desc"])}</p>
+        <ul class="muted">${c.items.map((i) => `<li>${i.installed ? "✅ " : ""}${escapeHTML(i.name)} (${formatSize(i.size)})</li>`).join("")}</ul>
+        ${c.complete ? `<p><span class="badge badge-ready">${escapeHTML(C.done)}</span></p>`
+          : c.fits ? `<button type="button" data-post="{{ url_for('admin.download_collection') }}" data-body='${escapeHTML(JSON.stringify({ tier }))}'>${escapeHTML(C.add)} (${formatSize(c.remaining_size)})</button>`
+          : `<p class="flash flash-error">${escapeHTML(C.full_disk)} (${formatSize(c.remaining_size)})</p>`}
+      </div>`).join("");
+    return data.collections;
+  }
+
+  // ── Country maps ──
+  async function loadCountries() {
+    const select = document.getElementById("country");
+    countries = (await (await fetch("{{ url_for('admin.download_countries') }}")).json()).countries;
+    select.innerHTML = `<option value="">${escapeHTML(C.country_pick)}</option>` + countries.map((c) =>
+      `<option value="${c.iso}" ${c.installed ? "disabled" : ""}>${escapeHTML(c.name)}${c.installed ? " ✅" : ""}</option>`).join("");
+    const mine = countries.find((c) => c.iso === COUNTRY && !c.installed);
+    if (mine) select.value = mine.iso;
+    showCountryNote();
+  }
+  function showCountryNote() {
+    const c = countries.find((x) => x.iso === document.getElementById("country").value);
+    document.getElementById("country-note").textContent = c
+      ? C.country_note.replace("__S__", formatSize(c.est_size_mb * 1024 ** 2)).replace("__M__", c.est_minutes) : "";
+  }
+  async function addCountry(iso) {
+    const data = await postJSON("{{ url_for('admin.download_map_country') }}", { iso });
+    if (data.error) alert(data.error);
+    Jobs.refresh();
+  }
+  document.getElementById("country").addEventListener("change", showCountryNote);
+  document.getElementById("add-country").addEventListener("click", () => {
+    const iso = document.getElementById("country").value;
+    if (iso) addCountry(iso);
+  });
+
+  // ── First visit: one button for the collection and the country map ──
+  Promise.all([loadCollections(), loadCountries()]).then(([collections]) => {
+    const button = document.getElementById("welcome-add");
+    if (!button) return;
+    const essentials = collections.essentials;
+    const map = countries.find((c) => c.iso === COUNTRY && !c.installed);
+    const size = (essentials && !essentials.complete ? essentials.remaining_size : 0) + (map ? map.est_size_mb * 1024 ** 2 : 0);
+    button.textContent = (map ? C.welcome_add_map : C.welcome_add) + " (" + formatSize(size) + ")";
+    button.disabled = !essentials || (essentials.complete && !map);
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      if (!essentials.complete) {
+        const data = await postJSON("{{ url_for('admin.download_collection') }}", { tier: "essentials" });
+        if (data.error) alert(data.error);
+      }
+      if (map) await addCountry(map.iso);
+      Jobs.refresh();
+    });
+  });
+
+  // ── Drag and drop your own files ──
+  const drop = document.getElementById("drop");
+  const picker = document.getElementById("files");
+  async function upload(files) {
+    const status = document.getElementById("upload-status");
+    let added = 0, failed = false;
+    for (const file of files) {
+      status.textContent = C.uploading.replace("__N__", file.name);
+      const form = new FormData();
+      form.append("file", file);
+      const response = await fetch("{{ url_for('admin.modules_install') }}", { method: "POST", body: form, headers: { Accept: "application/json" } });
+      const data = await response.json().catch(() => ({ error: window.T.failed }));
+      if (data.error) { failed = true; alert(`${file.name}: ${data.error}`); } else added++;
+    }
+    status.textContent = added ? C.upload_done : "";
+    if (added && !failed) location.reload();
+  }
+  picker.addEventListener("change", () => upload([...picker.files]));
+  ["dragover", "dragenter"].forEach((n) => drop.addEventListener(n, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((n) => drop.addEventListener(n, () => drop.classList.remove("over")));
+  drop.addEventListener("drop", (e) => { e.preventDefault(); upload([...e.dataTransfer.files]); });
+
+  // ── Search the Kiwix library ──
+  document.getElementById("kiwix-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const box = document.getElementById("kiwix-results");
+    const q = document.getElementById("kiwix-q").value.trim();
+    if (!q) return;
+    box.innerHTML = `<p class="muted">${escapeHTML(C.searching)}</p>`;
+    const data = await postJSON("{{ url_for('admin.download_search') }}",
+      { q, lang: document.getElementById("kiwix-lang").value });
+    if (data.error) { box.innerHTML = `<p class="flash flash-error">${escapeHTML(data.error)}</p>`; return; }
+    if (!data.results.length) { box.innerHTML = `<p class="muted">${escapeHTML(C.none)}</p>`; return; }
+    box.innerHTML = data.results.map((r, i) => `
+      <div class="row">
+        <div style="flex:1"><strong>${escapeHTML(r.title)}</strong> <span class="muted">${escapeHTML(r.flavour || "")} · ${formatSize(r.size)}</span>
+          <div class="muted">${escapeHTML(r.summary || "")}</div></div>
+        <button type="button" class="secondary" data-result="${i}">${escapeHTML(C.add_one)}</button>
+      </div>`).join("");
+    box.querySelectorAll("[data-result]").forEach((button) => button.addEventListener("click", async () => {
+      const r = data.results[Number(button.dataset.result)];
+      button.disabled = true;
+      const answer = await postJSON("{{ url_for('admin.download_custom') }}", {
+        title: r.title, url: r.url, summary: r.summary, opds_name: r.name, opds_flavour: r.flavour, lang: r.language,
+      });
+      if (answer.error) { button.disabled = false; alert(answer.error); }
+      Jobs.refresh();
+    }));
+  });
+
+  // ── PC check ──
+  document.getElementById("bench").addEventListener("click", async (event) => {
+    const out = document.getElementById("bench-result");
+    event.target.disabled = true;
+    out.textContent = C.bench_running;
+    const data = await postJSON("{{ url_for('admin.benchmark_run') }}", {});
+    event.target.disabled = false;
+    if (data.error) { out.textContent = data.error; return; }
+    out.textContent = `${C.score}: ${data.score}/100. ` + (data.recommended ? `${C.recommended}: ${C.models[data.recommended]}` : C.bench_none);
+  });
+
+  // ── USB ──
+  document.querySelectorAll("[data-usb]").forEach((button) => button.addEventListener("click", async () => {
+    const data = await postJSON(button.dataset.usb, { folder: document.getElementById("usb-folder").value });
+    if (data.error) alert(data.error);
+    Jobs.refresh();
+  }));
+</script>
+{% endblock %}

@@ -1,70 +1,131 @@
 """
-Tests _stale_content_keys() - the "know a newer version exists" half of
-content-refresh (see core/blueprints/admin.py). A pure function over plain
-data structures, so no Flask app/request context is needed to test it.
+Tests core/updates.py: finding newer content. It only looks. Nothing here may
+download anything.
 """
 
-from core.blueprints.admin import _stale_content_keys
-from core.downloader import MAPS_CATALOGUE
+import json
+from datetime import date, timedelta
+
+import pytest
+
+import core.updates as updates
+from core.downloader import LLM_CATALOGUE
+
+OLD = "https://download.kiwix.org/zim/wp_2026-01.zim"
+NEW = "https://download.kiwix.org/zim/wp_2026-06.zim"
 
 
-def _installed(folder, mod_type, source_url):
-    return (folder, {"type": mod_type, "source_url": source_url}, "loaded")
+class _Modules:
+    def __init__(self, **modules):
+        self.modules = modules
+
+    def list_modules(self):
+        return list(self.modules.items())
 
 
-def test_zim_flagged_when_live_url_differs_from_installed_source():
-    installed = [_installed("wikipedia_en_mini", "zim", "https://old.example/wp_2026-01.zim")]
-    quickstart = {"wikipedia_en_mini": {"live": True, "url": "https://old.example/wp_2026-06.zim"}}
-    assert _stale_content_keys(installed, quickstart) == {"wikipedia_en_mini"}
+def _zim(source_url=OLD, **extra):
+    return {"name": "Wiki", "type": "zim", "source_url": source_url, "opds_name": "wp", **extra}
 
 
-def test_zim_not_flagged_when_urls_match():
-    installed = [_installed("wikipedia_en_mini", "zim", "https://example/wp_2026-06.zim")]
-    quickstart = {"wikipedia_en_mini": {"live": True, "url": "https://example/wp_2026-06.zim"}}
-    assert _stale_content_keys(installed, quickstart) == set()
+@pytest.fixture
+def live(monkeypatch):
+    """What Kiwix currently publishes."""
+    answer = {"url": NEW, "size": 500}
+
+    def resolve(name, flavour, lang="eng"):
+        if answer.get("error"):
+            raise OSError("no internet")
+        return dict(answer)
+
+    monkeypatch.setattr(updates, "resolve_catalogue_entry", resolve)
+    return answer
 
 
-def test_zim_not_flagged_when_live_lookup_failed():
-    """A failed live lookup falls back to a static last-known-good URL that
-    can legitimately differ from what's installed for reasons having
-    nothing to do with a real newer version existing - must not be
-    reported as "stale" just because the two URLs happen to differ."""
-    installed = [_installed("wikipedia_en_mini", "zim", "https://example/wp_2026-06.zim")]
-    quickstart = {"wikipedia_en_mini": {"live": False, "url": "https://fallback.example/wp_2025-12.zim"}}
-    assert _stale_content_keys(installed, quickstart) == set()
+def _find(tmp_path, **modules):
+    return updates.find_updates(_Modules(**modules), str(tmp_path))
 
 
-def test_manual_install_without_source_url_is_never_flagged():
-    installed = [_installed("my_custom_zim", "zim", None)]
-    quickstart = {"my_custom_zim": {"live": True, "url": "https://example/whatever.zim"}}
-    assert _stale_content_keys(installed, quickstart) == set()
+def test_newer_file_is_offered_with_its_size(live, tmp_path):
+    result = _find(tmp_path, wiki=_zim())
+    assert result["items"] == [{"key": "wiki", "name": "Wiki", "size": 500}]
+    assert result["total_size"] == 500
+    assert result["online"] is True
 
 
-def test_map_flagged_when_maps_catalogue_url_differs(monkeypatch):
-    monkeypatch.setitem(MAPS_CATALOGUE, "map_uk", {"url": "https://example/map_uk_v2.mbtiles"})
-    installed = [_installed("map_uk", "mbtiles", "https://example/map_uk_v1.mbtiles")]
-    assert _stale_content_keys(installed, {}) == {"map_uk"}
+def test_same_file_from_another_mirror_is_not_an_update(live, tmp_path):
+    live["url"] = "https://mirror.kiwix.org/elsewhere/wp_2026-01.zim"
+    assert _find(tmp_path, wiki=_zim())["items"] == []
 
 
-def test_map_not_flagged_when_urls_match(monkeypatch):
-    monkeypatch.setitem(MAPS_CATALOGUE, "map_uk", {"url": "https://example/map_uk_v1.mbtiles"})
-    installed = [_installed("map_uk", "mbtiles", "https://example/map_uk_v1.mbtiles")]
-    assert _stale_content_keys(installed, {}) == set()
+def test_searched_items_are_checked_too_not_only_quick_start(live, tmp_path):
+    result = _find(tmp_path, some_discovered_book=_zim(opds_flavour="nopic", lang="fra"))
+    assert [i["key"] for i in result["items"]] == ["some_discovered_book"]
 
 
-def test_module_with_no_matching_catalogue_entry_is_not_flagged():
-    installed = [_installed("some_removed_catalogue_item", "zim", "https://example/x.zim")]
-    assert _stale_content_keys(installed, {}) == set()
+def test_manual_installs_are_left_alone(live, tmp_path):
+    assert _find(tmp_path, mine={"name": "Mine", "type": "zim"})["items"] == []
 
 
-def test_only_stale_modules_are_returned_from_a_mixed_list():
-    installed = [
-        _installed("fresh", "zim", "https://example/fresh.zim"),
-        _installed("stale", "zim", "https://example/stale_old.zim"),
-        _installed("manual", "zim", None),
-    ]
-    quickstart = {
-        "fresh": {"live": True, "url": "https://example/fresh.zim"},
-        "stale": {"live": True, "url": "https://example/stale_new.zim"},
-    }
-    assert _stale_content_keys(installed, quickstart) == {"stale"}
+def test_offline_is_reported_and_nothing_is_flagged(live, tmp_path):
+    live["error"] = True
+    result = _find(tmp_path, wiki=_zim())
+    assert result["items"] == []
+    assert result["online"] is False
+
+
+def test_old_country_map_is_offered_a_refresh(tmp_path):
+    def country(age):
+        built = (date.today() - timedelta(days=age)).strftime("%Y%m%d")
+        return {"name": "Map: Cyprus", "type": "mbtiles", "source": "protomaps_daily_build",
+                "iso": "CY", "build_date": built}
+
+    assert _find(tmp_path, country_cy=country(10))["items"] == []
+    old = _find(tmp_path, country_cy=country(updates.MAP_MAX_AGE_DAYS + 1))["items"]
+    assert old[0]["key"] == "country_cy" and old[0]["size"] > 0
+
+
+def test_old_world_map_is_offered_a_refresh_even_if_it_came_as_a_file(tmp_path, monkeypatch):
+    world = {"name": "World", "type": "mbtiles", "source_url": "https://old.example/world"}
+    monkeypatch.setattr(updates, "_map_age_days", lambda *a: updates.MAP_MAX_AGE_DAYS)
+    assert [i["key"] for i in _find(tmp_path, map_world_overview=world)["items"]] == ["map_world_overview"]
+
+
+def test_helper_update_only_when_the_tested_version_changed(tmp_path):
+    key = "assistant_phi4_mini"
+    current = LLM_CATALOGUE[key]["revision"]
+    base = {"name": "Helper", "type": "llm"}
+
+    assert _find(tmp_path, **{key: {**base, "revision": current}})["items"] == []
+    assert _find(tmp_path, **{key: base})["items"] == []  # installed by an older version
+    assert _find(tmp_path, **{key: {**base, "revision": "0" * 40}})["items"][0]["key"] == key
+
+
+def test_checker_keeps_the_last_result_while_offline(live, tmp_path, monkeypatch):
+    monkeypatch.setattr(updates.content_list, "refresh", lambda url: False)
+    path = str(tmp_path / "updates.json")
+    modules = _Modules(wiki=_zim())
+    checker = updates.UpdateChecker(modules, str(tmp_path), path)
+    assert checker.check()["total_size"] == 500
+
+    live["error"] = True
+    offline = checker.check()
+    assert offline["online"] is False and offline["total_size"] == 500
+    assert updates.UpdateChecker(modules, str(tmp_path), path).last()["total_size"] == 500
+
+
+def test_removed_and_updated_modules_drop_off_the_list(live, tmp_path, monkeypatch):
+    monkeypatch.setattr(updates.content_list, "refresh", lambda url: False)
+    modules = _Modules(wiki=_zim(), book=_zim())
+    checker = updates.UpdateChecker(modules, str(tmp_path), str(tmp_path / "updates.json"))
+    checker.check()
+
+    checker.forget("book")
+    assert [i["key"] for i in checker.last()["items"]] == ["wiki"]
+    del modules.modules["wiki"]
+    assert checker.last()["items"] == []
+
+
+def test_a_damaged_result_file_is_ignored(tmp_path):
+    path = tmp_path / "updates.json"
+    path.write_text(json.dumps(["not", "a", "dict"]), encoding="utf-8")
+    assert updates.UpdateChecker(_Modules(), str(tmp_path), str(path)).last()["items"] == []

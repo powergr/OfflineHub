@@ -1,22 +1,19 @@
 """
-admin blueprint: password-gated web UI. Replaces both the old tkinter
-first-run wizard and the tkinter admin panel with browser pages served from
-the same Flask process as the public portal.
+admin blueprint: the password-gated pages for whoever looks after the hub.
 
-Setup and the ongoing "Modules" page share the exact same download
-endpoints below (download_quickstart / download_search / download_custom).
-Each POST request binds its own key/item/url as local variables scoped to
-that single request+thread, which is what makes this safe for concurrent
-downloads. That's unlike the old tkinter wizard, where several download
-threads closed over one shared `for` loop's variables and clobbered each other.
+Home answers "can people use it?". Content adds and updates what is in the
+library. Every download goes through core/installer.py, one at a time.
 """
 
+import io
 import json
 import os
 import secrets
+import shutil
 import tempfile
-import threading
 import time
+import zipfile
+from datetime import datetime
 
 from flask import (
     Blueprint, abort, current_app, flash, jsonify, redirect,
@@ -24,43 +21,35 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
+import core.downloader as dl
+import core.module_manager as module_manager_module
+from core import connect, content_list, transfer
+from core import hotspot as hotspot_module
+from core.paths import installed_program
 from core.auth import generate_salt, hash_password, verify_password
 from core.benchmark import run_benchmark
-from core.downloader import (
-    CATALOGUE, CATEGORIES, LLM_CATALOGUE, MAPS_CATALOGUE, STARTER_BUNDLE_KEYS, CatalogueError,
-    llm_download_plan, resolve_catalogue_entry, search_catalogue,
-)
-from core.i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, translate
-from core.module_manager import MODULES_DIR
-import core.module_manager as module_manager_module
+from core.i18n import SUPPORTED_LANGUAGES
 from core.version import get_version
-from core import hotspot as hotspot_module
+from core.web import Lockout, check_csrf, csrf_token, t
 
 bp = Blueprint("admin", __name__)
 
-# "admin.setup"/"admin.setup_finish" used to live in here permanently,
-# which meant setup_finish (which resets the admin password AND the
-# hotspot password) was reachable with zero authentication at ANY time,
-# not just during first-run - confirmed as a real, unauthenticated full
-# admin-takeover path. They now live in _SETUP_DOWNLOAD_ENDPOINTS instead,
-# which _gate() below only opens up while first_run is still true; once
-# setup completes, both endpoints require a real session like everything
-# else. Only the login page itself needs to be reachable unconditionally.
 _ALWAYS_OPEN = {"admin.login"}
-_SETUP_DOWNLOAD_ENDPOINTS = {
-    "admin.setup", "admin.setup_finish",
-    "admin.download_quickstart", "admin.download_search",
-    "admin.download_custom", "admin.download_llm", "admin.download_map",
-    "admin.download_bundle", "admin.download_status", "admin.benchmark_run",
-}
+# Reachable without a password only until setup has been finished. Keep this
+# list as short as possible: setup_finish sets the admin password.
+_FIRST_RUN_ENDPOINTS = {"admin.setup", "admin.setup_finish"}
 
-_MAX_ATTEMPTS = 5
-_LOCKOUT_WINDOW = 300  # seconds
-_failed_logins: dict[str, list[float]] = {}
-_login_lock = threading.Lock()
+_lockout = Lockout()
+
+CONNECT_MODES = ("hotspot", "router", "wifi")
+AUDIENCES = ("everyone", "teachers", "off")
+PEOPLE_CHOICES = ("few", "class", "many")
+CATALOGUE_LANGS = {"en": "eng", "es": "spa", "fr": "fra", "de": "deu"}
+_VISITOR_WINDOW = 600  # seconds
+_SPACE_MARGIN = 500 * 1024 * 1024
 
 
-# ── Accessors ─────────────────────────────────────────────────────────────────
+# ── Accessors ────────────────────────────────────────────────────────────────
 
 def _cfg():
     return current_app.config["APP_CONFIG"]
@@ -70,115 +59,99 @@ def _save_cfg(cfg):
     current_app.config["SAVE_CONFIG"](cfg)
 
 
-def _module_mgr():
-    return current_app.config["MODULE_MGR"]
+def _app(name):
+    return current_app.config[name]
 
 
-def _registry():
-    return current_app.config["REGISTRY"]
+def _modules_dir():
+    return module_manager_module.MODULES_DIR
 
 
-def _downloader():
-    return current_app.config["DOWNLOADER"]
+def _installed_keys() -> set[str]:
+    return {folder for folder, _ in _app("MODULE_MGR").list_modules()}
 
 
-def _jobs():
-    return current_app.config["JOBS"]
+def _value(name: str):
+    """A field from a form or a JSON body."""
+    return request.form.get(name) or (request.get_json(silent=True) or {}).get(name)
 
 
-def _hotspot_mgr():
-    return current_app.config["HOTSPOT_MGR"]
+def _wants_json() -> bool:
+    return request.headers.get("Accept", "").startswith("application/json")
 
 
-def _tile_server():
-    return current_app.config["TILE_SERVER"]
+def _world_minutes() -> int:
+    from core.map_extract import estimate_seconds, tile_range
+
+    world = dl.MAPS_CATALOGUE["map_world_overview"]
+    tiles = 0
+    for zoom in range(world["maxzoom"] + 1):
+        x0, x1, y0, y1 = tile_range(world["bbox"], zoom)
+        tiles += (x1 - x0 + 1) * (y1 - y0 + 1)
+    return max(1, round(estimate_seconds(tiles) / 60))
 
 
-def _usage():
-    return current_app.config["USAGE"]
+def _free_bytes() -> int:
+    folder = _modules_dir()
+    while folder and not os.path.isdir(folder):
+        folder = os.path.dirname(folder)
+    return shutil.disk_usage(folder or ".").free
 
 
-def _t(key: str, **kwargs) -> str:
-    """Python-side counterpart to the Jinja `t()` context-processor helper
-    (core/app_factory.py) - for flash()/jsonify() messages built in route
-    code, which never go through template rendering at all."""
-    return translate(key, _cfg().get("language", DEFAULT_LANGUAGE), **kwargs)
-
-
-# ── CSRF ──────────────────────────────────────────────────────────────────────
-# No Flask-WTF/vendor dependency added - a session-bound token is all this
-# needs. Every admin template form carries it as a hidden field
-# (csrf_token()), and base.html's inline script attaches it as an
-# X-CSRF-Token header to every non-GET fetch() call site-wide, so no
-# individual fetch() call in any template had to be touched by hand.
-
-def _get_or_create_csrf_token() -> str:
-    token = session.get("csrf_token")
-    if not token:
-        token = secrets.token_hex(32)
-        session["csrf_token"] = token
-    return token
+def _folder_size(path: str) -> int:
+    total = 0
+    for folder, _dirs, names in os.walk(path):
+        for name in names:
+            try:
+                total += os.path.getsize(os.path.join(folder, name))
+            except OSError:
+                pass
+    return total
 
 
 @bp.context_processor
-def _inject_csrf():
-    return {"csrf_token": _get_or_create_csrf_token}
+def _inject():
+    return {"csrf_token": csrf_token}
 
-
-def _check_csrf():
-    if request.method in ("GET", "HEAD", "OPTIONS"):
-        return None
-    submitted = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token")
-    expected = session.get("csrf_token")
-    if not expected or not submitted or not secrets.compare_digest(submitted, expected):
-        abort(403)
-    return None
-
-
-# ── Session gate ──────────────────────────────────────────────────────────────
 
 @bp.before_request
 def _gate():
     if request.endpoint in _ALWAYS_OPEN:
-        return _check_csrf()
+        return check_csrf()
 
     if _cfg().get("first_run", True):
-        if request.endpoint in _SETUP_DOWNLOAD_ENDPOINTS:
-            return _check_csrf()
+        if request.endpoint in _FIRST_RUN_ENDPOINTS:
+            return check_csrf()
         return redirect(url_for("admin.setup"))
 
     if not session.get("admin_authed"):
         return redirect(url_for("admin.login"))
-    return _check_csrf()
+    return check_csrf()
 
 
-# ── Index ─────────────────────────────────────────────────────────────────────
+# ── Login ────────────────────────────────────────────────────────────────────
 
 @bp.route("/")
 def index():
-    """Bare '/admin' has no page of its own. Send visitors to whatever the
-    _gate() before_request would otherwise land them on (setup/login/modules)."""
-    return redirect(url_for("admin.modules"))
+    return redirect(url_for("admin.home"))
 
-
-# ── Login / logout ────────────────────────────────────────────────────────────
 
 @bp.route("/login", methods=["GET", "POST"])
 def login():
-    if request.method == "POST":
-        ip = request.remote_addr or "unknown"
-        if _is_locked_out(ip):
-            return render_template("admin/login.html", error=_t("login.too_many_attempts"))
-        password = request.form.get("password", "")
-        cfg = _cfg()
-        if verify_password(password, cfg.get("admin_password_hash", ""), cfg.get("admin_password_salt", "")):
-            _clear_lockout(ip)
-            session["admin_authed"] = True
-            session.permanent = True
-            return redirect(url_for("admin.modules"))
-        _record_failure(ip)
-        return render_template("admin/login.html", error=_t("login.incorrect_password"))
-    return render_template("admin/login.html", error=None)
+    if request.method != "POST":
+        return render_template("admin/login.html", error=None)
+    ip = request.remote_addr or "unknown"
+    if _lockout.is_locked(ip):
+        return render_template("admin/login.html", error=t("login.too_many_attempts"))
+    cfg = _cfg()
+    if verify_password(request.form.get("password", ""), cfg.get("admin_password_hash", ""),
+                       cfg.get("admin_password_salt", "")):
+        _lockout.clear(ip)
+        session["admin_authed"] = True
+        session.permanent = True
+        return redirect(url_for("admin.home"))
+    _lockout.fail(ip)
+    return render_template("admin/login.html", error=t("login.incorrect_password"))
 
 
 @bp.route("/logout")
@@ -187,369 +160,286 @@ def logout():
     return redirect(url_for("portal.index"))
 
 
-def _is_locked_out(ip: str) -> bool:
-    with _login_lock:
-        attempts = [t for t in _failed_logins.get(ip, []) if time.time() - t < _LOCKOUT_WINDOW]
-        _failed_logins[ip] = attempts
-        return len(attempts) >= _MAX_ATTEMPTS
-
-
-def _record_failure(ip: str):
-    with _login_lock:
-        _failed_logins.setdefault(ip, []).append(time.time())
-
-
-def _clear_lockout(ip: str):
-    with _login_lock:
-        _failed_logins.pop(ip, None)
-
-
-# ── First-run setup ───────────────────────────────────────────────────────────
+# ── First-run setup: three questions and a password ──────────────────────────
 
 @bp.route("/setup")
 def setup():
-    from core.downloader import refresh_catalogue
+    from core.map_extract import load_countries
 
-    try:
-        quickstart = refresh_catalogue()
-    except Exception:
-        quickstart = {}
-    installed_keys = {folder for folder, _ in _module_mgr().list_modules()}
-    bundle_remaining = [k for k in STARTER_BUNDLE_KEYS if k not in installed_keys]
-    return render_template(
-        "admin/setup.html", config=_cfg(), quickstart=quickstart,
-        quickstart_categories=CATEGORIES,
-        llm_catalogue=LLM_CATALOGUE, maps_catalogue=MAPS_CATALOGUE,
-        installed_keys=installed_keys,
-        bundle_remaining=bundle_remaining,
-        bundle_total=len(STARTER_BUNDLE_KEYS),
-        bundle_size=sum(quickstart.get(k, {}).get("size", 0) or 0 for k in bundle_remaining),
-    )
+    cfg = _cfg()
+    chosen = request.args.get("lang")
+    if cfg.get("first_run", True) and chosen in SUPPORTED_LANGUAGES:
+        cfg["language"] = chosen
+        _save_cfg(cfg)
+    countries = sorted(((name, iso) for iso, (name, _bbox) in load_countries().items()))
+    return render_template("admin/setup.html", config=cfg, countries=countries)
 
 
 @bp.route("/setup/finish", methods=["POST"])
 def setup_finish():
     cfg = _cfg()
-    cfg["hotspot"]["ssid"] = request.form.get("ssid", "OfflineHub").strip() or "OfflineHub"
-    cfg["hotspot"]["password"] = request.form.get("hotspot_password", "")
-
+    ssid = request.form.get("ssid", "OfflineHub").strip() or "OfflineHub"
+    wifi_password = request.form.get("hotspot_password", "")
     p1 = request.form.get("admin_password", "")
     p2 = request.form.get("admin_password_confirm", "")
+
+    error = None
     if len(p1) < 6:
-        flash(_t("flash.password_too_short"), "error")
+        error = "flash.password_too_short"
+    elif p1 != p2:
+        error = "flash.passwords_dont_match"
+    elif not _valid_wifi_password(wifi_password):
+        error = "flash.wifi_password_length"
+    if error:
+        flash(t(error), "error")
         return redirect(url_for("admin.setup"))
-    if p1 != p2:
-        flash(_t("flash.passwords_dont_match"), "error")
-        return redirect(url_for("admin.setup"))
+
+    cfg["hotspot"]["ssid"] = ssid
+    cfg["hotspot"]["password"] = wifi_password
+    language = request.form.get("language")
+    if language in SUPPORTED_LANGUAGES:
+        cfg["language"] = language
+    cfg["country"] = request.form.get("country", "")
+    people = request.form.get("people")
+    cfg["people"] = people if people in PEOPLE_CHOICES else "few"
+    # More than eight people cannot all join the PC's own hotspot.
+    cfg["connect_mode"] = "hotspot" if cfg["people"] == "few" else "router"
+
     cfg["admin_password_salt"] = generate_salt()
     cfg["admin_password_hash"] = hash_password(p1, cfg["admin_password_salt"])
-
     cfg["first_run"] = False
     _save_cfg(cfg)
     session["admin_authed"] = True
-    flash(_t("flash.setup_complete"), "success")
-    return redirect(url_for("admin.modules"))
+    flash(t("flash.setup_complete"), "success")
+    return redirect(url_for("admin.content", welcome=1))
 
 
-# ── Modules ───────────────────────────────────────────────────────────────────
+def _valid_wifi_password(password: str) -> bool:
+    """Windows and every phone expect 8 to 63 characters, or none at all."""
+    return not password or 8 <= len(password) <= 63
 
-@bp.route("/modules")
-def modules():
-    from core.downloader import refresh_catalogue
 
-    module_mgr = _module_mgr()
-    registry = _registry()
-    installed = [
-        (folder, data, registry.get_status(folder))
-        for folder, data in module_mgr.list_modules()
+# ── Home: can people use it? ─────────────────────────────────────────────────
+
+def _connection() -> dict:
+    cfg = _cfg()
+    mode = cfg.get("connect_mode", "hotspot")
+    manager = _app("HOTSPOT_MGR")
+    address = manager.get_local_ip()
+    port = cfg.get("portal_port", 8000)
+    wifi = cfg.get("hotspot", {}) if mode == "hotspot" else cfg.get("router_wifi", {})
+    return {
+        "mode": mode,
+        "running": manager.is_running(),
+        "address": address,
+        "url": connect.portal_url(address, port),
+        "other_urls": [connect.portal_url(a, port) for a in connect.list_addresses() if a != address],
+        "network_ok": not address.startswith("127."),
+        "ssid": wifi.get("ssid", ""),
+        "password": wifi.get("password", ""),
+    }
+
+
+def _recent_visitors() -> int:
+    now = time.time()
+    return sum(1 for seen in _app("VISITORS").values() if now - seen < _VISITOR_WINDOW)
+
+
+@bp.route("/home")
+def home():
+    module_mgr, registry = _app("MODULE_MGR"), _app("REGISTRY")
+    content = [
+        folder for folder, data in module_mgr.list_modules()
+        if data.get("type") != "llm" and registry.get_status(folder) != "error"
     ]
-    try:
-        quickstart = refresh_catalogue()
-    except Exception:
-        quickstart = {}
-    installed_keys = {folder for folder, _ in module_mgr.list_modules()}
-    bundle_remaining = [k for k in STARTER_BUNDLE_KEYS if k not in installed_keys]
     return render_template(
-        "admin/modules.html", installed=installed, quickstart=quickstart,
-        quickstart_categories=CATEGORIES,
-        llm_catalogue=LLM_CATALOGUE, maps_catalogue=MAPS_CATALOGUE,
-        installed_keys=installed_keys,
-        bundle_remaining=bundle_remaining,
-        bundle_total=len(STARTER_BUNDLE_KEYS),
-        bundle_size=sum(quickstart.get(k, {}).get("size", 0) or 0 for k in bundle_remaining),
-        content_updates=_stale_content_keys(installed, quickstart),
-        usage_counts=_usage().get_counts(),
+        "admin/home.html", config=_cfg(), connection=_connection(),
+        content_count=len(content) + len(_app("SHARED").list()),
+        visitors=_recent_visitors(), updates=_app("UPDATES").last(),
+        free_bytes=_free_bytes(), is_admin=hotspot_module.is_admin(),
     )
 
 
-def _stale_content_keys(installed, quickstart) -> set[str]:
-    """
-    Which installed modules have a newer snapshot available at their
-    original source, compared against the manifest's own recorded
-    "source_url" (see ModuleManager.install_from_download) - a ZIM's
-    filename encodes its build date, so a changed URL means Kiwix has
-    since published a newer one. Manual/zip installs have no "source_url"
-    at all (nothing to compare against) and are silently skipped, not
-    flagged. ZIM comparisons only count when `quickstart[folder]["live"]`
-    is True - a failed live lookup falling back to the last-known-good
-    static URL must never be mistaken for "content is stale," since that
-    static URL can differ from what's installed for reasons having nothing
-    to do with a real newer release existing.
-    """
-    stale = set()
-    for folder, data, _status in installed:
-        source_url = data.get("source_url")
-        if not source_url:
-            continue
-        if data.get("type") == "zim":
-            entry = quickstart.get(folder)
-            if entry and entry.get("live") and entry.get("url") and entry["url"] != source_url:
-                stale.add(folder)
-        elif data.get("type") == "mbtiles":
-            entry = MAPS_CATALOGUE.get(folder)
-            if entry and entry.get("url") and entry["url"] != source_url:
-                stale.add(folder)
-    return stale
+@bp.route("/connect", methods=["POST"])
+def save_connection():
+    cfg = _cfg()
+    mode = request.form.get("mode")
+    if mode in CONNECT_MODES:
+        cfg["connect_mode"] = mode
+    if "ssid" in request.form:
+        password = request.form.get("password", "")
+        if not _valid_wifi_password(password):
+            flash(t("flash.wifi_password_length"), "error")
+            return redirect(url_for("admin.home"))
+        target = "hotspot" if cfg.get("connect_mode", "hotspot") == "hotspot" else "router_wifi"
+        cfg.setdefault(target, {})["ssid"] = request.form.get("ssid", "").strip()
+        cfg[target]["password"] = password
+    _save_cfg(cfg)
+    flash(t("flash.settings_saved"), "success")
+    return redirect(url_for("admin.home"))
 
 
-@bp.route("/modules/install", methods=["POST"])
-def modules_install():
-    module_mgr = _module_mgr()
-    filepath = request.form.get("filepath", "").strip()
-    upload = request.files.get("file")
-
-    try:
-        if upload and upload.filename:
-            # secure_filename strips any path components (e.g. "../../evil")
-            # the browser-supplied filename might carry - without it, this
-            # would be a second, independent traversal on top of the
-            # "filepath" field below, writing outside tempdir entirely.
-            safe_name = secure_filename(upload.filename)
-            if not safe_name:
-                raise ValueError(_t("flash.provide_file_or_upload"))
-            target = os.path.join(tempfile.gettempdir(), safe_name)
-            upload.save(target)
-        elif filepath:
-            if not os.path.isfile(filepath):
-                raise FileNotFoundError(_t("flash.file_not_found", path=filepath))
-            target = filepath
-        else:
-            raise ValueError(_t("flash.provide_file_or_upload"))
-
-        if target.lower().endswith(".zip"):
-            module_mgr.install_from_zip(target)
-        else:
-            module_mgr.install_from_raw_file(target)
-        flash(_t("flash.module_installed"), "success")
-    except Exception as e:
-        flash(str(e), "error")
-    return redirect(url_for("admin.modules"))
+@bp.route("/hotspot/toggle", methods=["POST"])
+def hotspot_toggle():
+    cfg = _cfg()
+    manager = _app("HOTSPOT_MGR")
+    if manager.is_running():
+        manager.stop()
+        cfg["hotspot"]["enabled"] = False
+    else:
+        ok, message = manager.start()
+        cfg["hotspot"]["enabled"] = ok
+        if not ok:
+            flash(message, "error")
+    _save_cfg(cfg)
+    return redirect(url_for("admin.home"))
 
 
-@bp.route("/modules/remove", methods=["POST"])
-def modules_remove():
-    folder = request.form.get("folder", "")
-    # Must be an actually-installed module, not just any path that happens
-    # to join onto something real under MODULES_DIR - confirmed real:
-    # without this check, folder="..\\..\\SomeOtherFolder" passed the old
-    # os.path.isdir() check for any real directory, and rmtree() then
-    # deleted it, wherever it actually was, with the app's admin rights.
-    installed = {f for f, _ in _module_mgr().list_modules()}
-    if folder not in installed:
-        flash(_t("flash.unknown_module"), "error")
-        return redirect(url_for("admin.modules"))
-
-    # A map's sqlite connection is cached separately by TileServer (not
-    # visible to ModuleManager/ContentRegistry) - must be closed before
-    # remove()'s rmtree() or a previously-viewed map's still-open .mbtiles
-    # file fails to delete with a Windows PermissionError.
-    _tile_server().close(folder)
-    _module_mgr().remove(folder)
-    _usage().forget(folder)
-    flash(_t("flash.removed", name=folder), "success")
-    return redirect(url_for("admin.modules"))
+@bp.route("/connect/status")
+def connect_status():
+    """Who is connected. Asked for separately because Windows is slow to say."""
+    places = None
+    if _app("HOTSPOT_MGR").is_running():
+        places = connect.hotspot_places()
+        if places is None:
+            places = (len(_app("HOTSPOT_MGR").list_connected_devices()),
+                      connect.DEFAULT_HOTSPOT_LIMIT)
+    return jsonify({
+        "visitors": _recent_visitors(),
+        "places": {"used": places[0], "maximum": places[1]} if places else None,
+    })
 
 
-# ── Downloads (shared by /admin/setup and /admin/modules) ───────────────────
+@bp.route("/poster")
+def poster():
+    connection = _connection()
+    wifi_qr = None
+    if connection["ssid"]:
+        wifi_qr = connect.qr_svg(connect.wifi_qr_text(connection["ssid"], connection["password"]))
+    return render_template(
+        "admin/poster.html", connection=connection, wifi_qr=wifi_qr,
+        url_qr=connect.qr_svg(connection["url"]),
+    )
+
+
+@bp.route("/teacher-pin", methods=["POST"])
+def teacher_pin():
+    cfg = _cfg()
+    if request.form.get("action") == "remove":
+        cfg["teacher_pin_hash"] = cfg["teacher_pin_salt"] = ""
+        flash(t("flash.pin_removed"), "success")
+    else:
+        pin = request.form.get("pin", "").strip()
+        if len(pin) < 4:
+            flash(t("flash.pin_too_short"), "error")
+            return redirect(url_for("admin.home"))
+        cfg["teacher_pin_salt"] = generate_salt()
+        cfg["teacher_pin_hash"] = hash_password(pin, cfg["teacher_pin_salt"])
+        flash(t("flash.pin_saved"), "success")
+    _save_cfg(cfg)
+    return redirect(url_for("admin.home"))
+
+
+# ── Content ──────────────────────────────────────────────────────────────────
+
+@bp.route("/content")
+def content():
+    module_mgr, registry = _app("MODULE_MGR"), _app("REGISTRY")
+    counts = _app("USAGE").get_counts()
+    stale = {item["key"] for item in _app("UPDATES").last()["items"]}
+    installed = [
+        {
+            "key": folder, "data": data, "status": registry.get_status(folder),
+            "size": _folder_size(os.path.join(_modules_dir(), folder)),
+            "opens": counts.get(folder, 0), "outdated": folder in stale,
+        }
+        for folder, data in module_mgr.list_modules()
+    ]
+    keys = {m["key"] for m in installed}
+    lang = CATALOGUE_LANGS.get(_cfg().get("language", "en"), "eng")
+    # The library's language and English. Other languages are found by search.
+    catalogue = sorted(
+        ((key, item) for key, item in dl.CATALOGUE.items() if item.get("lang", "eng") in (lang, "eng")),
+        key=lambda kv: (kv[1].get("lang", "eng") != lang, kv[1]["name"]),
+    )
+    return render_template(
+        "admin/content.html", config=_cfg(), installed=installed, installed_keys=keys,
+        search_lang=lang,
+        catalogue=catalogue, llm_catalogue=dl.LLM_CATALOGUE,
+        llm_names={k: v["name"] for k, v in dl.LLM_CATALOGUE.items()},
+        maps_catalogue=dl.MAPS_CATALOGUE, free_bytes=_free_bytes(),
+        world_minutes=_world_minutes(),
+        helper_installed=any(m["data"].get("type") == "llm" for m in installed),
+        welcome=request.args.get("welcome"),
+    )
+
+
+@bp.route("/content/collections")
+def collections():
+    """The ready-made collections with live sizes, and whether each fits."""
+    lang = _cfg().get("language", "en")
+    tiers = content_list.collections_for(lang)
+    keys = [k for tier in tiers.values() for k in tier]
+    live = dl.refresh_catalogue(keys=list(dict.fromkeys(keys)))
+    installed, free = _installed_keys(), _free_bytes()
+
+    result = {}
+    for tier, tier_keys in tiers.items():
+        items = [
+            {"key": k, "name": dl.CATALOGUE[k]["name"], "size": live.get(k, {}).get("size", 0),
+             "installed": k in installed}
+            for k in tier_keys if k in dl.CATALOGUE
+        ]
+        remaining = sum(i["size"] for i in items if not i["installed"])
+        result[tier] = {
+            "items": items, "remaining_size": remaining,
+            "complete": all(i["installed"] for i in items),
+            "fits": remaining + _SPACE_MARGIN <= free,
+            "sizes_known": all(i["size"] or i["installed"] for i in items),
+        }
+    return jsonify({"collections": result, "free": free})
+
+
+@bp.route("/downloads/collection", methods=["POST"])
+def download_collection():
+    tiers = content_list.collections_for(_cfg().get("language", "en"))
+    keys = tiers.get(_value("tier") or "")
+    if not keys:
+        return jsonify({"error": t("flash.unknown_catalogue_key")}), 404
+    missing = [k for k in keys if k in dl.CATALOGUE and k not in _installed_keys()]
+    if not missing:
+        return jsonify({"error": t("flash.bundle_already_installed")}), 409
+
+    live = dl.refresh_catalogue(keys=missing)
+    if sum(live[k].get("size", 0) for k in missing) + _SPACE_MARGIN > _free_bytes():
+        return jsonify({"error": t("content.not_enough_space")}), 409
+
+    installer = _app("INSTALLER")
+    return jsonify({"job_ids": [installer.zim(k, dl.CATALOGUE[k]) for k in missing]})
+
 
 @bp.route("/downloads/quickstart", methods=["POST"])
 def download_quickstart():
-    key = request.form.get("key") or (request.get_json(silent=True) or {}).get("key")
-    if key not in CATALOGUE:
-        return jsonify({"error": _t("flash.unknown_catalogue_key")}), 404
-    if _is_installed(key):
-        return jsonify({"error": _t("flash.already_installed", name=key)}), 409
-
-    item = dict(CATALOGUE[key])
-    try:
-        live = resolve_catalogue_entry(
-            item["opds_name"], item.get("opds_flavour"), lang=item.get("lang", "eng")
-        )
-    except CatalogueError as e:
-        return jsonify({"error": str(e)}), 502
-
-    item["url"] = live["url"]
-    from core.downloader import DOWNLOAD_DIR
-    dest = os.path.join(DOWNLOAD_DIR, f"{key}.zim")
-
-    jobs = _jobs()
-    job_id = jobs.new_job()
-    module_mgr = _module_mgr()
-
-    def on_success(path):
-        module_mgr.install_from_download(key, item, path)
-
-    threading.Thread(
-        target=_downloader().download,
-        args=(item["url"], dest, jobs.progress_cb(job_id), jobs.done_cb(job_id, on_success)),
-        kwargs={"cancel_event": jobs.cancel_event(job_id)},
-        daemon=True,
-    ).start()
-    return jsonify({"job_id": job_id})
-
-
-@bp.route("/downloads/bundle", methods=["POST"])
-def download_bundle():
-    """
-    Installs STARTER_BUNDLE_KEYS as one action instead of making a new
-    admin evaluate all six Quick Start cards individually on day one.
-    Downloads/installs each not-already-installed item one at a time
-    (reusing Downloader.download() synchronously inside this background
-    thread, the same call a single-item download wraps in its own thread)
-    so one job tracks combined progress across the whole bundle.
-    """
-    keys = [k for k in STARTER_BUNDLE_KEYS if not _is_installed(k)]
-    if not keys:
-        return jsonify({"error": _t("flash.bundle_already_installed")}), 409
-
-    resolved = []
-    for key in keys:
-        item = dict(CATALOGUE[key])
-        try:
-            live = resolve_catalogue_entry(
-                item["opds_name"], item.get("opds_flavour"), lang=item.get("lang", "eng")
-            )
-        except CatalogueError as e:
-            return jsonify({"error": _t("flash.could_not_resolve", name=item["name"], error=str(e))}), 502
-        item["url"] = live["url"]
-        resolved.append((key, item))
-
-    from core.downloader import DOWNLOAD_DIR
-
-    jobs = _jobs()
-    job_id = jobs.new_job()
-    module_mgr = _module_mgr()
-    downloader = _downloader()
-    # Captured here, in the request's own Flask app context, and passed
-    # into the background thread as a plain value - current_app (which
-    # _t() reads) isn't available once this request finishes, and the
-    # thread easily outlives it (a bundle download can run for minutes).
-    lang = _cfg().get("language", DEFAULT_LANGUAGE)
-
-    cancel_event = jobs.cancel_event(job_id)
-
-    def run():
-        total = len(resolved)
-        for i, (key, item) in enumerate(resolved):
-            if cancel_event.is_set():
-                jobs.done_cb(job_id)(False, "", "Cancelled")
-                return
-
-            dest = os.path.join(DOWNLOAD_DIR, f"{key}.zim")
-            outcome = {}
-
-            def progress_cb(pct, speed, i=i):
-                overall = (i + pct / 100) / total * 100
-                jobs.progress_cb(job_id)(overall, speed)
-
-            def done_cb(success, path, error=None):
-                outcome["success"] = success
-                outcome["error"] = error
-
-            downloader.download(item["url"], dest, progress_cb, done_cb, cancel_event=cancel_event)
-
-            if not outcome.get("success"):
-                fallback = translate("flash.failed_to_download", lang, name=item["name"])
-                jobs.done_cb(job_id)(False, "", outcome.get("error") or fallback)
-                return
-            try:
-                module_mgr.install_from_download(key, item, dest)
-            except Exception as e:
-                jobs.done_cb(job_id)(False, "", str(e))
-                return
-
-        jobs.done_cb(job_id)(True, "")
-
-    threading.Thread(target=run, daemon=True).start()
-    return jsonify({"job_id": job_id, "count": len(keys)})
-
-
-@bp.route("/downloads/update", methods=["POST"])
-def download_update():
-    """
-    Re-downloads an already-installed CATALOGUE/MAPS_CATALOGUE module from
-    its current source and replaces the install in place - the "fetch it"
-    half of content-refresh visibility (_stale_content_keys() in modules()
-    is the "know a newer version exists" half). Only meaningful for modules
-    that were themselves installed from one of those catalogues in the
-    first place (manual/zip installs have no catalogue entry to re-fetch
-    from), enforced by requiring the manifest's own type to match a real
-    catalogue lookup rather than trusting the client-supplied key alone.
-    """
-    key = request.form.get("key") or (request.get_json(silent=True) or {}).get("key")
-    manifest = _module_mgr().get_manifest(key) if key else None
-    if manifest is None:
-        return jsonify({"error": _t("flash.unknown_module")}), 404
-
-    mod_type = manifest.get("type")
-    from core.downloader import DOWNLOAD_DIR
-    module_mgr = _module_mgr()
-
-    if mod_type == "zim":
-        if key not in CATALOGUE:
-            return jsonify({"error": _t("flash.no_quickstart_entry", key=key)}), 400
-        item = dict(CATALOGUE[key])
-        try:
-            live = resolve_catalogue_entry(
-                item["opds_name"], item.get("opds_flavour"), lang=item.get("lang", "eng")
-            )
-        except CatalogueError as e:
-            return jsonify({"error": str(e)}), 502
-        item["url"] = live["url"]
-        dest = os.path.join(DOWNLOAD_DIR, f"{key}.zim")
-        install_fn = module_mgr.install_from_download
-    elif mod_type == "mbtiles":
-        if key not in MAPS_CATALOGUE:
-            return jsonify({"error": _t("flash.no_maps_entry", key=key)}), 400
-        item = dict(MAPS_CATALOGUE[key])
-        dest = os.path.join(DOWNLOAD_DIR, f"{key}.mbtiles")
-        install_fn = module_mgr.install_map_from_download
-    else:
-        return jsonify({"error": _t("flash.cant_update_type", type=mod_type)}), 400
-
-    jobs = _jobs()
-    job_id = jobs.new_job()
-
-    def on_success(path):
-        install_fn(key, item, path, replace=True)
-
-    threading.Thread(
-        target=_downloader().download,
-        args=(item["url"], dest, jobs.progress_cb(job_id), jobs.done_cb(job_id, on_success)),
-        kwargs={"cancel_event": jobs.cancel_event(job_id)},
-        daemon=True,
-    ).start()
-    return jsonify({"job_id": job_id})
+    key = _value("key")
+    if key not in dl.CATALOGUE:
+        return jsonify({"error": t("flash.unknown_catalogue_key")}), 404
+    if key in _installed_keys():
+        return jsonify({"error": t("flash.already_installed", name=key)}), 409
+    return jsonify({"job_id": _app("INSTALLER").zim(key, dl.CATALOGUE[key])})
 
 
 @bp.route("/downloads/search", methods=["POST"])
 def download_search():
-    body = request.get_json(force=True, silent=True) or {}
+    body = request.get_json(silent=True) or {}
     query = (body.get("q") or "").strip()
     if not query:
         return jsonify({"results": []})
+    # The library's language unless another is picked. "" means any language.
+    lang = body.get("lang")
+    if lang not in (*CATALOGUE_LANGS.values(), ""):
+        lang = CATALOGUE_LANGS.get(_cfg().get("language", "en"), "eng")
     try:
-        results = search_catalogue(query, count=20)
+        results = dl.search_catalogue(query, lang=lang, count=20)
     except Exception as e:
         return jsonify({"error": str(e)}), 502
     return jsonify({"results": results})
@@ -557,395 +447,384 @@ def download_search():
 
 @bp.route("/downloads/custom", methods=["POST"])
 def download_custom():
-    body = request.get_json(force=True, silent=True) or {}
-    name = (body.get("name") or _t("flash.custom_content_default")).strip()
-    url = body.get("url")
+    """Adds one result of the live Kiwix search."""
+    body = request.get_json(silent=True) or {}
+    url = body.get("url") or ""
     if not url:
-        return jsonify({"error": _t("flash.missing_url")}), 400
+        return jsonify({"error": t("flash.missing_url")}), 400
+    if not content_list.is_allowed_url(url):
+        return jsonify({"error": t("flash.unapproved_site")}), 400
 
-    key = _slugify(name)
-    if _is_installed(key):
-        return jsonify({"error": _t("flash.already_installed", name=name)}), 409
+    name = (body.get("title") or body.get("name") or t("flash.custom_content_default")).strip()
+    opds_name, flavour = body.get("opds_name") or None, body.get("opds_flavour") or None
+    lang = (body.get("lang") or "eng").split(",")[0]
+    key = next(
+        (k for k, item in dl.CATALOGUE.items()
+         if item["opds_name"] == opds_name and item.get("opds_flavour") == flavour),
+        None,
+    ) or _slugify("_".join(p for p in (opds_name, flavour) if p) or name)
+    if key in _installed_keys():
+        return jsonify({"error": t("flash.already_installed", name=name)}), 409
 
-    from core.downloader import DOWNLOAD_DIR
-    dest = os.path.join(DOWNLOAD_DIR, f"{key}.zim")
-    item = {"name": name, "emoji": "📚", "description": body.get("summary", "")}
-
-    jobs = _jobs()
-    job_id = jobs.new_job()
-    module_mgr = _module_mgr()
-
-    def on_success(path):
-        module_mgr.install_from_download(key, item, path)
-
-    threading.Thread(
-        target=_downloader().download,
-        args=(url, dest, jobs.progress_cb(job_id), jobs.done_cb(job_id, on_success)),
-        kwargs={"cancel_event": jobs.cancel_event(job_id)},
-        daemon=True,
-    ).start()
-    return jsonify({"job_id": job_id, "key": key})
-
-
-@bp.route("/downloads/llm", methods=["POST"])
-def download_llm():
-    key = request.form.get("key") or (request.get_json(silent=True) or {}).get("key")
-    if key not in LLM_CATALOGUE:
-        return jsonify({"error": _t("flash.unknown_llm_key")}), 404
-    if _is_installed(key):
-        return jsonify({"error": _t("flash.already_installed", name=key)}), 409
-
-    item = dict(LLM_CATALOGUE[key])
-    files, dest_dir = llm_download_plan(key)
-
-    jobs = _jobs()
-    job_id = jobs.new_job()
-    module_mgr = _module_mgr()
-
-    def on_success(path):
-        module_mgr.install_llm_from_download(key, item, path)
-
-    threading.Thread(
-        target=_downloader().download_set,
-        args=(files, dest_dir, jobs.progress_cb(job_id), jobs.done_cb(job_id, on_success)),
-        kwargs={"cancel_event": jobs.cancel_event(job_id)},
-        daemon=True,
-    ).start()
-    return jsonify({"job_id": job_id})
-
-
-@bp.route("/benchmark/run", methods=["POST"])
-def benchmark_run():
-    """Quick PC check (core/benchmark.py): score plus which assistant fits."""
-    return jsonify(run_benchmark(LLM_CATALOGUE, module_manager_module.MODULES_DIR))
+    item = {"name": name, "emoji": "📚", "description": body.get("summary", ""), "url": url,
+            "opds_name": opds_name, "opds_flavour": flavour, "lang": lang}
+    return jsonify({"job_id": _app("INSTALLER").zim(key, item), "key": key})
 
 
 @bp.route("/downloads/map", methods=["POST"])
 def download_map():
-    key = request.form.get("key") or (request.get_json(silent=True) or {}).get("key")
-    if key not in MAPS_CATALOGUE:
-        return jsonify({"error": _t("flash.unknown_map_key")}), 404
-    if _is_installed(key):
-        return jsonify({"error": _t("flash.already_installed", name=key)}), 409
-
-    item = dict(MAPS_CATALOGUE[key])
-    from core.downloader import DOWNLOAD_DIR
-    dest = os.path.join(DOWNLOAD_DIR, f"{key}.mbtiles")
-
-    jobs = _jobs()
-    job_id = jobs.new_job()
-    module_mgr = _module_mgr()
-
-    def on_success(path):
-        module_mgr.install_map_from_download(key, item, path)
-
-    threading.Thread(
-        target=_downloader().download,
-        args=(item["url"], dest, jobs.progress_cb(job_id), jobs.done_cb(job_id, on_success)),
-        kwargs={"cancel_event": jobs.cancel_event(job_id)},
-        daemon=True,
-    ).start()
-    return jsonify({"job_id": job_id})
+    key = _value("key")
+    if key not in dl.MAPS_CATALOGUE:
+        return jsonify({"error": t("flash.unknown_map_key")}), 404
+    if key in _installed_keys():
+        return jsonify({"error": t("flash.already_installed", name=key)}), 409
+    return jsonify({"job_id": _app("INSTALLER").map_pack(key)})
 
 
 @bp.route("/downloads/countries")
 def download_countries():
-    """
-    The bundled country list (core/data/country_bboxes.json) plus each
-    entry's computed maxzoom/tile_count/estimated size - all pure math, no
-    network I/O, so this is cheap on every call and needs no caching of its
-    own. The frontend fetches this once and filters it client-side (the
-    whole list is ~20KB), unlike the ZIM "Discover" search which hits a
-    live API per query.
-    """
     from core.map_extract import estimate_seconds, estimate_size_mb, load_countries, pick_maxzoom
 
-    installed = {folder for folder, _ in _module_mgr().list_modules()}
+    installed = _installed_keys()
     countries = []
     for iso, (name, bbox) in load_countries().items():
-        maxzoom, tile_count = pick_maxzoom(bbox)
+        maxzoom, tiles = pick_maxzoom(bbox)
         countries.append({
-            "iso": iso,
-            "name": name,
-            "maxzoom": maxzoom,
-            "tile_count": tile_count,
-            "est_size_mb": round(estimate_size_mb(tile_count)),
-            # Measured live against the real source server, not guessed -
-            # see CONCURRENCY's comment in core/map_extract.py. Shown so an
-            # admin can see a large country is genuinely a 20-30+ minute
-            # wait before committing to it, not a stuck/broken download.
-            "est_minutes": round(estimate_seconds(tile_count) / 60, 1),
+            "iso": iso, "name": name, "maxzoom": maxzoom,
+            "est_size_mb": round(estimate_size_mb(tiles)),
+            "est_minutes": max(1, round(estimate_seconds(tiles) / 60)),
             "installed": f"country_{iso.lower()}" in installed,
         })
-    return jsonify({"countries": countries})
+    return jsonify({"countries": sorted(countries, key=lambda c: c["name"])})
 
 
 @bp.route("/downloads/map_country", methods=["POST"])
 def download_map_country():
-    """
-    Self-serve country map download: extracts the requested country's
-    tiles live from Protomaps' daily build (core/map_extract.py) straight
-    into a local .mbtiles file, in a background thread reporting progress
-    through the same JobTracker/pollJob() pattern every other download in
-    this file already uses - see download_quickstart above for the
-    reference shape this follows.
-    """
-    from core.map_extract import ExtractionCancelled, extract_country, load_countries
+    from core.map_extract import load_countries
 
-    iso = request.form.get("iso") or (request.get_json(silent=True) or {}).get("iso")
-    countries = load_countries()
-    if iso not in countries:
-        return jsonify({"error": _t("flash.unknown_country")}), 404
-    key = f"country_{iso.lower()}"
-    if _is_installed(key):
-        return jsonify({"error": _t("flash.already_installed", name=key)}), 409
+    iso = _value("iso")
+    if iso not in load_countries():
+        return jsonify({"error": t("flash.unknown_country")}), 404
+    if f"country_{iso.lower()}" in _installed_keys():
+        return jsonify({"error": t("flash.already_installed", name=iso)}), 409
+    return jsonify({"job_id": _app("INSTALLER").country(iso)})
 
-    name, _bbox = countries[iso]
-    from core.downloader import DOWNLOAD_DIR
-    dest = os.path.join(DOWNLOAD_DIR, f"{key}.mbtiles")
 
-    jobs = _jobs()
-    job_id = jobs.new_job()
-    module_mgr = _module_mgr()
+@bp.route("/downloads/llm", methods=["POST"])
+def download_llm():
+    key = _value("key")
+    if key not in dl.LLM_CATALOGUE:
+        return jsonify({"error": t("flash.unknown_llm_key")}), 404
+    if key in _installed_keys():
+        return jsonify({"error": t("flash.already_installed", name=key)}), 409
+    return jsonify({"job_id": _app("INSTALLER").llm(key)})
 
-    def on_success(path):
-        module_mgr.install_extracted_map(iso, name, path)
 
-    # extract_country() doesn't share Downloader.download()'s (url, dest,
-    # progress_cb, done_cb) signature - it returns a result dict on success
-    # instead of calling a done_cb - so it's wrapped here rather than
-    # passed straight to Thread like the other download routes.
-    def run():
-        try:
-            extract_country(iso, dest, jobs.progress_cb(job_id), cancel_event=jobs.cancel_event(job_id))
-        except ExtractionCancelled:
-            jobs.done_cb(job_id)(False, "", "Cancelled")
-            return
-        except Exception as e:
-            jobs.done_cb(job_id)(False, "", str(e))
-            return
-        jobs.done_cb(job_id, on_success)(True, dest)
+@bp.route("/assistant/install", methods=["POST"])
+def assistant_install():
+    """Checks the PC and fetches the best helper it can run."""
+    result = run_benchmark(dl.LLM_CATALOGUE, _modules_dir())
+    key = result.get("recommended")
+    if not key:
+        return jsonify({"error": t("content.helper_too_weak")}), 409
+    if key in _installed_keys():
+        return jsonify({"error": t("flash.already_installed", name=key)}), 409
+    return jsonify({"job_id": _app("INSTALLER").llm(key)})
 
-    threading.Thread(target=run, daemon=True).start()
+
+@bp.route("/assistant/audience", methods=["POST"])
+def assistant_audience():
+    audience = request.form.get("audience")
+    if audience not in AUDIENCES:
+        abort(400)
+    cfg = _cfg()
+    cfg["helper_audience"] = audience
+    _save_cfg(cfg)
+    flash(t("flash.settings_saved"), "success")
+    return redirect(url_for("admin.content"))
+
+
+@bp.route("/benchmark/run", methods=["POST"])
+def benchmark_run():
+    """Quick PC check (core/benchmark.py): score plus which helper fits."""
+    return jsonify(run_benchmark(dl.LLM_CATALOGUE, _modules_dir()))
+
+
+# ── Updates: always ask first ────────────────────────────────────────────────
+
+@bp.route("/content/check", methods=["POST"])
+def check_updates():
+    result = _app("UPDATES").check()
+    if not result["online"]:
+        flash(t("flash.no_internet_for_check"), "error")
+    elif not result["items"]:
+        flash(t("flash.all_up_to_date"), "success")
+    return redirect(url_for("admin.home"))
+
+
+@bp.route("/downloads/update", methods=["POST"])
+def download_update():
+    key = _value("key")
+    if not key or key not in _installed_keys():
+        return jsonify({"error": t("flash.unknown_module")}), 404
+    job_id = _app("INSTALLER").update(key)
+    if not job_id:
+        return jsonify({"error": t("flash.cannot_update", key=key)}), 400
     return jsonify({"job_id": job_id})
+
+
+@bp.route("/downloads/update_all", methods=["POST"])
+def download_update_all():
+    installer = _app("INSTALLER")
+    job_ids = [installer.update(item["key"]) for item in _app("UPDATES").last()["items"]]
+    job_ids = [j for j in job_ids if j]
+    if _wants_json():
+        return jsonify({"job_ids": job_ids})
+    flash(t("flash.updates_started", count=len(job_ids)), "success")
+    return redirect(url_for("admin.home"))
+
+
+# ── Downloads in progress ────────────────────────────────────────────────────
+
+@bp.route("/downloads/active")
+def download_active():
+    return jsonify({"jobs": _app("JOBS").active()})
 
 
 @bp.route("/downloads/<job_id>/status")
 def download_status(job_id):
-    job = _jobs().get(job_id)
+    job = _app("JOBS").describe(job_id)
     if job is None:
-        return jsonify({"error": _t("flash.unknown_job")}), 404
+        return jsonify({"error": t("flash.unknown_job")}), 404
     return jsonify(job)
 
 
 @bp.route("/downloads/<job_id>/cancel", methods=["POST"])
 def download_cancel(job_id):
-    """
-    Asks a running background download/extraction to stop. Best-effort and
-    not instant: the background thread only notices at its next check (a
-    download checks every 256KB chunk, an extraction between tiles), and
-    up to CONCURRENCY already-in-flight tile fetches still have to finish
-    naturally either way - but the job is marked "cancelled" immediately
-    here so the admin UI can reflect that right away rather than waiting
-    for the background thread to catch up.
-    """
-    if not _jobs().cancel(job_id):
-        return jsonify({"error": _t("flash.unknown_job")}), 404
+    if not _app("JOBS").cancel(job_id):
+        return jsonify({"error": t("flash.unknown_job")}), 404
     return ("", 204)
 
 
-# ── Hotspot ───────────────────────────────────────────────────────────────────
+# ── Your own files, remove, USB copy ─────────────────────────────────────────
 
-@bp.route("/hotspot", methods=["GET", "POST"])
-def hotspot():
-    cfg = _cfg()
-    if request.method == "POST":
-        cfg["hotspot"]["ssid"] = request.form.get("ssid", "")
-        cfg["hotspot"]["password"] = request.form.get("password", "")
-        _save_cfg(cfg)
-        flash(_t("flash.hotspot_saved"), "success")
-        return redirect(url_for("admin.hotspot"))
+@bp.route("/modules/install", methods=["POST"])
+def modules_install():
+    module_mgr = _app("MODULE_MGR")
+    filepath = request.form.get("filepath", "").strip().strip('"')
+    upload = request.files.get("file")
+    scratch = None
+    try:
+        if upload and upload.filename:
+            # secure_filename removes any path the browser-supplied name has.
+            safe_name = secure_filename(upload.filename)
+            if not safe_name:
+                raise ValueError(t("flash.provide_file_or_upload"))
+            # A folder of its own, so uploads never overwrite other files.
+            scratch = tempfile.mkdtemp(prefix="offlinehub-upload-")
+            target = os.path.join(scratch, safe_name)
+            upload.save(target)
+        elif filepath:
+            if not os.path.isfile(filepath):
+                raise FileNotFoundError(t("flash.file_not_found", path=filepath))
+            target = filepath
+        else:
+            raise ValueError(t("flash.provide_file_or_upload"))
 
-    mgr = _hotspot_mgr()
-    return render_template(
-        "admin/hotspot.html", config=cfg,
-        running=mgr.is_running(), ip=mgr.get_local_ip(),
-        is_admin=hotspot_module.is_admin(),
-    )
+        if target.lower().endswith(".zip"):
+            module_mgr.install_from_zip(target)
+        else:
+            module_mgr.install_from_raw_file(target)
+    except Exception as e:
+        if _wants_json():
+            return jsonify({"error": str(e)}), 400
+        flash(str(e), "error")
+        return redirect(url_for("admin.content"))
+    finally:
+        if scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
 
-
-@bp.route("/hotspot/toggle", methods=["POST"])
-def hotspot_toggle():
-    cfg = _cfg()
-    mgr = _hotspot_mgr()
-    if mgr.is_running():
-        mgr.stop()
-        cfg["hotspot"]["enabled"] = False
-    else:
-        ok, msg = mgr.start()
-        cfg["hotspot"]["enabled"] = ok
-        if not ok:
-            flash(msg, "error")
-    _save_cfg(cfg)
-    return redirect(url_for("admin.hotspot"))
-
-
-@bp.route("/hotspot/devices")
-def hotspot_devices():
-    return jsonify({"devices": _hotspot_mgr().list_connected_devices()})
-
-
-# ── Services ──────────────────────────────────────────────────────────────────
-
-@bp.route("/services")
-def services():
-    module_mgr = _module_mgr()
-    registry = _registry()
-    items = [
-        (folder, data, registry.get_status(folder))
-        for folder, data in module_mgr.list_modules()
-    ]
-    return render_template("admin/services.html", modules=items)
+    if _wants_json():
+        return jsonify({"ok": True})
+    flash(t("flash.module_installed"), "success")
+    return redirect(url_for("admin.content"))
 
 
-@bp.route("/services/unload", methods=["POST"])
-def services_unload():
+@bp.route("/modules/remove", methods=["POST"])
+def modules_remove():
     folder = request.form.get("folder", "")
-    _registry().unload(folder)
-    flash(_t("flash.unloaded", name=folder), "success")
-    return redirect(url_for("admin.services"))
+    # Only a module that is really installed, never just any path that exists.
+    if folder not in _installed_keys():
+        flash(t("flash.unknown_module"), "error")
+        return redirect(url_for("admin.content"))
+    try:
+        _app("INSTALLER").remove(folder)
+    except OSError as e:
+        flash(str(e), "error")
+        return redirect(url_for("admin.content"))
+    _app("USAGE").forget(folder)
+    flash(t("flash.removed", name=folder), "success")
+    return redirect(url_for("admin.content"))
 
 
-# ── Help ──────────────────────────────────────────────────────────────────────
+@bp.route("/transfer/export", methods=["POST"])
+def transfer_export():
+    folder = (_value("folder") or "").strip().strip('"')
+    if not os.path.isdir(folder):
+        return jsonify({"error": t("flash.folder_not_found", path=folder)}), 400
+    modules_dir, shared_dir = _modules_dir(), _app("SHARED").base_dir
+    queue, tracker = _app("QUEUE"), _app("JOBS")
+
+    def run(job_id):
+        transfer.export_library(folder, modules_dir, shared_dir,
+                                tracker.progress_cb(job_id), tracker.cancel_event(job_id))
+        tracker.done_cb(job_id)(True, folder)
+
+    return jsonify({"job_id": queue.submit("usb-export", t("content.usb_export"), run)})
+
+
+@bp.route("/transfer/import", methods=["POST"])
+def transfer_import():
+    folder = (_value("folder") or "").strip().strip('"')
+    if not os.path.isdir(folder):
+        return jsonify({"error": t("flash.folder_not_found", path=folder)}), 400
+    module_mgr, modules_dir = _app("MODULE_MGR"), _modules_dir()
+    shared_dir = _app("SHARED").base_dir
+    queue, tracker = _app("QUEUE"), _app("JOBS")
+
+    def run(job_id):
+        transfer.import_library(folder, module_mgr, modules_dir, shared_dir,
+                                module_manager_module.VALID_TYPES,
+                                tracker.progress_cb(job_id), tracker.cancel_event(job_id))
+        tracker.done_cb(job_id)(True, folder)
+
+    return jsonify({"job_id": queue.submit("usb-import", t("content.usb_import"), run)})
+
+
+# ── Help and settings ────────────────────────────────────────────────────────
 
 @bp.route("/help")
 def help_page():
     return render_template("admin/help.html")
 
 
-# ── Settings ──────────────────────────────────────────────────────────────────
-
 @bp.route("/settings", methods=["GET", "POST"])
 def settings():
     cfg = _cfg()
-    if request.method == "POST":
-        try:
-            cfg["portal_port"] = int(request.form.get("portal_port", 8000))
-        except ValueError:
-            flash(_t("flash.port_not_a_number"), "error")
-            return redirect(url_for("admin.settings"))
+    if request.method != "POST":
+        return render_template("admin/settings.html", config=cfg)
 
-        cfg["autostart"] = "autostart" in request.form
-        if cfg["autostart"]:
-            _register_autostart()
-
-        language = request.form.get("language")
-        if language in SUPPORTED_LANGUAGES:
-            cfg["language"] = language
-
-        p1 = request.form.get("new_password", "")
-        p2 = request.form.get("confirm_password", "")
-        if p1 or p2:
-            if p1 != p2:
-                flash(_t("flash.passwords_dont_match"), "error")
-                return redirect(url_for("admin.settings"))
-            if len(p1) < 6:
-                flash(_t("flash.password_too_short"), "error")
-                return redirect(url_for("admin.settings"))
-            cfg["admin_password_salt"] = generate_salt()
-            cfg["admin_password_hash"] = hash_password(p1, cfg["admin_password_salt"])
-
-        _save_cfg(cfg)
-        flash(_t("flash.settings_saved"), "success")
+    try:
+        port = int(request.form.get("portal_port", 8000))
+        if not 1 <= port <= 65535:
+            raise ValueError
+    except ValueError:
+        flash(t("flash.port_not_a_number"), "error")
         return redirect(url_for("admin.settings"))
 
-    return render_template("admin/settings.html", config=cfg)
+    p1 = request.form.get("new_password", "")
+    p2 = request.form.get("confirm_password", "")
+    if p1 or p2:
+        if p1 != p2:
+            flash(t("flash.passwords_dont_match"), "error")
+            return redirect(url_for("admin.settings"))
+        if len(p1) < 6:
+            flash(t("flash.password_too_short"), "error")
+            return redirect(url_for("admin.settings"))
+        cfg["admin_password_salt"] = generate_salt()
+        cfg["admin_password_hash"] = hash_password(p1, cfg["admin_password_salt"])
+
+    cfg["portal_port"] = port
+    was_autostart = cfg.get("autostart", False)
+    cfg["autostart"] = "autostart" in request.form
+    if cfg["autostart"] != was_autostart:
+        _set_autostart(cfg["autostart"])
+    language = request.form.get("language")
+    if language in SUPPORTED_LANGUAGES:
+        cfg["language"] = language
+    _save_cfg(cfg)
+    flash(t("flash.settings_saved"), "success")
+    return redirect(url_for("admin.settings"))
 
 
 @bp.route("/diagnostics/export")
 def diagnostics_export():
-    """Zips the log file(s), config.json (password hash/salt/secret_key
-    redacted - nothing else in it is sensitive), and the installed-module
-    list into one file a non-technical admin can email or hand to whoever's
-    helping them, without needing to find C:\\OfflineHub themselves."""
-    import io
-    import zipfile
-    from datetime import datetime
-
+    """Zips the logs, the settings without any secrets, and the list of
+    installed modules, ready to email to whoever is helping."""
     from core.logging_setup import LOG_DIR
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         if os.path.isdir(LOG_DIR):
-            for fname in os.listdir(LOG_DIR):
-                fpath = os.path.join(LOG_DIR, fname)
-                if os.path.isfile(fpath):
-                    zf.write(fpath, arcname=f"logs/{fname}")
+            for name in os.listdir(LOG_DIR):
+                path = os.path.join(LOG_DIR, name)
+                if os.path.isfile(path):
+                    zf.write(path, arcname=f"logs/{name}")
 
         cfg = dict(_cfg())
-        for secret_field in ("admin_password_hash", "admin_password_salt", "secret_key"):
-            if secret_field in cfg:
-                cfg[secret_field] = "[redacted]"
-        if isinstance(cfg.get("hotspot"), dict):
-            cfg["hotspot"] = dict(cfg["hotspot"])
-            cfg["hotspot"]["password"] = "[redacted]"
+        for field in ("admin_password_hash", "admin_password_salt", "secret_key",
+                      "teacher_pin_hash", "teacher_pin_salt"):
+            if field in cfg:
+                cfg[field] = "[redacted]"
+        for field in ("hotspot", "router_wifi"):
+            if isinstance(cfg.get(field), dict):
+                cfg[field] = {**cfg[field], "password": "[redacted]"}
         zf.writestr("config.json", json.dumps(cfg, indent=2))
 
-        module_mgr = _module_mgr()
-        registry = _registry()
-        modules_info = [
-            {
-                "folder": folder,
-                "name": data.get("name", folder),
-                "type": data.get("type"),
-                "status": registry.get_status(folder),
-            }
-            for folder, data in module_mgr.list_modules()
-        ]
-        zf.writestr("installed_modules.json", json.dumps(modules_info, indent=2))
+        registry = _app("REGISTRY")
+        zf.writestr("installed_modules.json", json.dumps([
+            {"folder": folder, "name": data.get("name", folder), "type": data.get("type"),
+             "status": registry.get_status(folder)}
+            for folder, data in _app("MODULE_MGR").list_modules()
+        ], indent=2))
         zf.writestr("app_version.txt", get_version())
 
     buf.seek(0)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    return send_file(
-        buf, mimetype="application/zip", as_attachment=True,
-        download_name=f"offlinehub_diagnostics_{timestamp}.zip",
-    )
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return send_file(buf, mimetype="application/zip", as_attachment=True,
+                     download_name=f"offlinehub_diagnostics_{stamp}.zip")
 
-
-# ── Update check ──────────────────────────────────────────────────────────────
 
 @bp.route("/updates/check")
 def updates_check():
+    """Is there a newer version of OfflineHub itself?"""
     from core.update_check import check_for_update
 
     update = check_for_update(get_version())
-    if update:
-        return jsonify({"available": True, **update})
-    return jsonify({"available": False})
+    return jsonify({"available": True, **update} if update else {"available": False})
 
 
-def _register_autostart():
+def _autostart_command() -> str:
+    """What Windows runs at sign-in. Quoted, because Program Files has a space."""
     import sys
+
+    program = installed_program()
+    if program:
+        return f'"{program}"'
+    # Running from source: Python alone would just open an empty console.
+    pythonw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    main_py = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                           "main.py")
+    return f'"{pythonw}" "{main_py}"'
+
+
+def _set_autostart(enabled: bool):
     import winreg
     try:
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            0, winreg.KEY_SET_VALUE,
-        )
-        winreg.SetValueEx(key, "OfflineHub", 0, winreg.REG_SZ, sys.executable)
-        winreg.CloseKey(key)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Run",
+                            0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                winreg.SetValueEx(key, "OfflineHub", 0, winreg.REG_SZ, _autostart_command())
+            else:
+                try:
+                    winreg.DeleteValue(key, "OfflineHub")
+                except FileNotFoundError:
+                    pass
     except Exception as e:
-        flash(_t("flash.autostart_failed", error=str(e)), "error")
+        flash(t("flash.autostart_failed", error=str(e)), "error")
 
-
-# ── Utility ───────────────────────────────────────────────────────────────────
 
 def _slugify(name: str) -> str:
     safe = "".join(c if c.isalnum() or c in (" ", "-", "_") else "_" for c in name).strip()
-    return safe.replace(" ", "_").lower() or "custom_module"
-
-
-def _is_installed(key: str) -> bool:
-    return os.path.isdir(os.path.join(MODULES_DIR, key))
+    return safe.replace(" ", "_").lower()[:60] or "custom_module"

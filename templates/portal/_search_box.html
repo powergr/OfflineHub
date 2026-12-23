@@ -1,0 +1,4 @@
+<form class="big-search" action="/search" method="get" role="search">
+  <input type="search" name="q" value="{{ query | default('') }}" placeholder="{{ t('visitor.search_placeholder') }}" aria-label="{{ t('common.search') }}" />
+  <button type="submit">{{ t('common.search') }}</button>
+</form>

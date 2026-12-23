@@ -1,0 +1,67 @@
+{% extends "portal/_layout.html" %}
+{% block title %}{{ set.title }}{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('teacher.home') }}">&larr; {{ t('teacher.your_sets') }}</a></p>
+<h1>{{ set.title }}</h1>
+
+<div class="card item-row">
+  {% if qr %}<div class="qr" style="width: 150px;">{{ qr | safe }}</div>{% endif %}
+  <div class="grow">
+    <p>{{ t('teacher.share_this') }}</p>
+    <p style="font-size: 18px; margin-top: 8px; word-break: break-all;"><a href="{{ url_for('portal.set_page', set_id=set.id) }}">{{ set_url }}</a></p>
+  </div>
+</div>
+
+<h2>{{ t('teacher.in_this_set') }}</h2>
+{% if not set['items'] %}<p class="muted">{{ t('visitor.set_empty') }}</p>{% endif %}
+<div class="stack">
+  {% for item in set['items'] %}
+  <div class="card item-row">
+    <span class="grow">{{ item.title }}</span>
+    <form method="post" action="{{ url_for('teacher.remove_item', set_id=set.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      <input type="hidden" name="item" value="{{ item.id }}" />
+      <button type="submit" class="secondary">{{ t('common.remove') }}</button>
+    </form>
+  </div>
+  {% endfor %}
+</div>
+
+<h2>{{ t('teacher.add_files') }}</h2>
+<div class="card">
+  <p class="muted">{{ t('teacher.file_types') }}</p>
+  <form method="post" action="{{ url_for('teacher.upload', set_id=set.id) }}" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+    <input type="file" name="file" multiple required accept=".pdf,.txt,.jpg,.jpeg,.png,.gif,.webp,.mp4,.webm,.mp3,.m4a,.ogg" style="margin: 14px 0; display: block; max-width: 100%;" />
+    <button type="submit">{{ t('teacher.upload') }}</button>
+  </form>
+</div>
+
+<h2>{{ t('teacher.add_article') }}</h2>
+<form class="big-search" method="get">
+  <input type="search" name="q" value="{{ query }}" placeholder="{{ t('visitor.search_placeholder') }}" />
+  <button type="submit">{{ t('common.search') }}</button>
+</form>
+{% if query and not results %}<p>{{ t('portal.no_results_for', query=query) }}</p>{% endif %}
+<div class="stack">
+  {% for r in results %}
+  <div class="card item-row">
+    <div class="grow"><a href="{{ r.url }}" target="_blank">{{ r.title }}</a><div class="muted">{{ r.source }}</div></div>
+    <form method="post" action="{{ url_for('teacher.add_article', set_id=set.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      <input type="hidden" name="module" value="{{ r.module }}" />
+      <input type="hidden" name="path" value="{{ r.path }}" />
+      <input type="hidden" name="title" value="{{ r.title }}" />
+      <input type="hidden" name="q" value="{{ query }}" />
+      <button type="submit">{{ t('teacher.add') }}</button>
+    </form>
+  </div>
+  {% endfor %}
+</div>
+
+<h2>{{ t('teacher.delete_set') }}</h2>
+<form method="post" action="{{ url_for('teacher.delete_set', set_id=set.id) }}" onsubmit="return confirm({{ t('teacher.confirm_delete') | tojson | forceescape }});">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+  <button type="submit" class="danger">{{ t('teacher.delete_set') }}</button>
+</form>
+{% endblock %}

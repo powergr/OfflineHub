@@ -329,7 +329,12 @@ def extract_country(iso: str, dest_mbtiles_path: str, progress_cb=None,
     name, bbox = countries[iso]
 
     maxzoom, _ = pick_maxzoom(bbox, max_tiles=max_tiles)
+    return extract_region(dest_mbtiles_path, name, bbox, maxzoom, progress_cb, cancel_event)
 
+
+def extract_region(dest_mbtiles_path: str, name: str, bbox, maxzoom: int,
+                   progress_cb=None, cancel_event=None) -> dict:
+    """extract_country() for any box, used for the world overview."""
     source_url = find_daily_build_url()
     source = _HttpRangeSource(source_url)
     reader = Reader(source)

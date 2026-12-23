@@ -1,0 +1,143 @@
+{% extends "admin/base.html" %}
+{% block title %}{{ t('nav.home') }}{% endblock %}
+{% block content %}
+{% set ready = content_count > 0 and connection.network_ok and (connection.mode != 'hotspot' or connection.running) %}
+<div class="page-header">
+  <div>
+    <h1>🏠 {{ t('home.title') }}</h1>
+    <p class="sub">{{ t('home.ready_yes') if ready else t('home.ready_no') }}</p>
+  </div>
+  <span class="badge {{ 'badge-ready' if ready else 'badge-error' }}">{{ t('home.badge_yes') if ready else t('home.badge_no') }}</span>
+</div>
+
+{% include "admin/_jobs.html" %}
+
+<div class="home-grid">
+  <div class="card">
+    <div class="row">
+      <span>{{ '✅' if content_count else '❌' }} {{ t('home.check_content', count=content_count) }}</span>
+      <a href="{{ url_for('admin.content') }}">{{ t('home.add_content') }}</a>
+    </div>
+    <div class="row">
+      {% if connection.mode == 'hotspot' %}
+        <span>{{ '✅' if connection.running else '❌' }} {{ t('home.check_hotspot_on') if connection.running else t('home.check_hotspot_off') }}</span>
+      {% else %}
+        <span>{{ '✅' if connection.network_ok else '❌' }} {{ t('home.check_network_on') if connection.network_ok else t('home.check_network_off') }}</span>
+      {% endif %}
+    </div>
+    <div class="row">
+      <span id="visitor-line">{{ '✅' if visitors else '➖' }} {{ t('home.check_visitors', count=visitors) }}</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title" style="margin-top:0">{{ t('home.address_title') }}</div>
+    <p style="font-size: clamp(18px, 5.6vw, 26px); font-weight: 700; overflow-wrap: anywhere;">{{ connection.url }}</p>
+    {% if connection.other_urls %}
+    <p class="muted" style="margin-top: 6px;">{{ t('home.other_addresses') }} {{ connection.other_urls | join(', ') }}</p>
+    {% endif %}
+    <p style="margin-top: 14px;"><a class="btn" href="{{ url_for('admin.poster') }}" target="_blank">🖨️ {{ t('home.print_poster') }}</a></p>
+    <p style="margin-top: 14px;"><a href="/connect-help" target="_blank">{{ t('connect.router_link') }}</a></p>
+  </div>
+
+  <div class="card">
+    <div class="section-title" style="margin-top:0">{{ t('home.how_connect') }}</div>
+    <form method="post" action="{{ url_for('admin.save_connection') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      {% for mode in ('hotspot', 'router', 'wifi') %}
+      <label class="choice">
+        <input type="radio" name="mode" value="{{ mode }}" {{ 'checked' if connection.mode == mode }} onchange="this.form.querySelectorAll('input[name=ssid], input[name=password]').forEach((el) => el.disabled = true); this.form.submit();" />
+        <span><strong>{{ t('home.mode_' ~ mode) }}</strong><br /><span class="muted">{{ t('home.mode_' ~ mode ~ '_desc') }}</span></span>
+      </label>
+      {% endfor %}
+
+      <label for="ssid">{{ t('hotspot.ssid_label') }}</label>
+      <input type="text" id="ssid" name="ssid" value="{{ connection.ssid }}" />
+      <label for="password">{{ t('hotspot.password_label') }}</label>
+      <input type="text" id="password" name="password" value="{{ connection.password }}" />
+      {% if connection.mode != 'hotspot' %}<p class="muted" style="margin-top: 8px;">{{ t('home.wifi_for_poster') }}</p>{% endif %}
+      <button type="submit" style="margin-top: 14px;">{{ t('common.save') }}</button>
+    </form>
+
+    {% if connection.mode == 'hotspot' %}
+    <form method="post" action="{{ url_for('admin.hotspot_toggle') }}" style="margin-top: 16px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      <button type="submit" class="{{ 'secondary' if connection.running else '' }}">
+        {{ t('hotspot.stop_hotspot') if connection.running else t('hotspot.start_hotspot') }}
+      </button>
+    </form>
+    {% if not is_admin %}<p class="flash flash-error" style="margin-top: 12px;">{{ t('hotspot.admin_required_body') }}</p>{% endif %}
+    <p class="muted" id="places-line" style="margin-top: 10px;">{{ t('home.eight_limit') }}</p>
+    {% elif connection.running %}
+    <form method="post" action="{{ url_for('admin.hotspot_toggle') }}" style="margin-top: 16px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      <button type="submit" class="secondary">{{ t('hotspot.stop_hotspot') }}</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <div class="section-title" style="margin-top:0">{{ t('home.updates') }}</div>
+    {% if updates['items'] %}
+      {% for item in updates['items'] %}
+      <div class="row"><span>{{ item.name }}</span><span class="muted">{{ item.size | size }}</span></div>
+      {% endfor %}
+      <button type="button" style="margin-top: 14px;" id="update-all"
+              data-post="{{ url_for('admin.download_update_all') }}"
+              data-confirm="{{ t('home.confirm_update_all', count=updates['items'] | length, size=updates.total_size | size) }}">
+        {{ t('home.update_all', count=updates['items'] | length, size=updates.total_size | size) }}
+      </button>
+    {% else %}
+      <p>{{ t('home.up_to_date') if updates.checked_at else t('home.not_checked') }}</p>
+    {% endif %}
+    {% if updates.checked_at %}<p class="muted" style="margin-top: 8px;">{{ t('home.last_checked', when=updates.checked_at | ago) }}</p>{% endif %}
+    <p class="muted" style="margin-top: 8px;">{{ t('home.updates_ask_first') }}</p>
+    <form method="post" action="{{ url_for('admin.check_updates') }}" style="margin-top: 12px;">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      <button type="submit" class="secondary">{{ t('home.check_now') }}</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <div class="section-title" style="margin-top:0">{{ t('teacher.title') }}</div>
+    <p class="muted">{{ t('home.teacher_about') }}</p>
+    <form method="post" action="{{ url_for('admin.teacher_pin') }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+      <label for="pin">{{ t('home.pin_change') if config.get('teacher_pin_hash') else t('home.pin_new') }}</label>
+      <input type="text" id="pin" name="pin" inputmode="numeric" autocomplete="off" minlength="4" />
+      <div style="display:flex; gap:8px; margin-top: 12px; flex-wrap: wrap;">
+        <button type="submit">{{ t('common.save') }}</button>
+        {% if config.get('teacher_pin_hash') %}<button type="submit" name="action" value="remove" class="danger">{{ t('home.pin_off') }}</button>{% endif %}
+      </div>
+    </form>
+    <p style="margin-top: 12px;"><a href="/teacher/" target="_blank">{{ t('home.open_teacher') }}</a></p>
+  </div>
+
+  <div class="card">
+    <div class="section-title" style="margin-top:0">{{ t('home.space') }}</div>
+    <p style="font-size: 26px; font-weight: 700;">{{ free_bytes | size }}</p>
+    <p class="muted">{{ t('home.space_free') }}</p>
+  </div>
+</div>
+
+<style>
+  .home-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; align-items: start; }
+  .choice { display: flex; gap: 10px; align-items: flex-start; color: var(--text); cursor: pointer; }
+  .choice input { margin-top: 3px; }
+</style>
+{% endblock %}
+{% block scripts %}
+{% include "admin/_scripts.html" %}
+<script>
+  (async () => {
+    try {
+      const data = await (await fetch("{{ url_for('admin.connect_status') }}")).json();
+      const line = document.getElementById("places-line");
+      if (line && data.places) {
+        line.textContent = {{ t('home.places_used', used='__U__', maximum='__M__') | tojson }}
+          .replace("__U__", data.places.used).replace("__M__", data.places.maximum);
+      }
+    } catch (e) {}
+  })();
+</script>
+{% endblock %}

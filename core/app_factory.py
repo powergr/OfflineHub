@@ -8,13 +8,19 @@ between a customtkinter desktop app and a separate Flask portal. "/" and
 import os
 import secrets
 import sys
+import time
 
 from flask import Flask, redirect, request, url_for
 
+import core.module_manager as module_manager_module
+import core.shared_sets as shared_sets_module
+import core.updates as updates_module
+from core import content_list, web
 from core.downloader import Downloader
 from core.hotspot import HotspotManager
-from core.i18n import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES, translate
-from core.jobs import JobTracker
+from core.i18n import SUPPORTED_LANGUAGES
+from core.installer import Installer
+from core.jobs import DownloadQueue, JobTracker
 from core.module_manager import ModuleManager
 from core.registry import ContentRegistry
 from core.tileserver import TileServer
@@ -30,7 +36,8 @@ else:
 _TEMPLATE_DIR = os.path.join(_APP_ROOT, "templates")
 _ASSETS_DIR = os.path.join(_APP_ROOT, "assets", "portal")
 
-_SETUP_OPEN_PREFIXES = ("/admin/setup", "/admin/downloads", "/admin/login", "/static", "/_internal")
+_SETUP_OPEN_PREFIXES = ("/admin/setup", "/admin/login", "/connect-help", "/lang/",
+                        "/static", "/_internal")
 
 
 def create_app(config: dict, save_config) -> Flask:
@@ -45,6 +52,8 @@ def create_app(config: dict, save_config) -> Flask:
         config["secret_key"] = secrets.token_hex(32)
         save_config(config)
     app.secret_key = config["secret_key"]
+    # Other websites must not be able to make a logged-in browser post here.
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["MAX_CONTENT_LENGTH"] = None  # ZIM/model uploads can be multi-GB
 
     registry = ContentRegistry()
@@ -53,13 +62,26 @@ def create_app(config: dict, save_config) -> Flask:
     hotspot_mgr = HotspotManager(config)
     tile_server = TileServer()
 
+    content_list.load()
+    jobs = JobTracker()
+    queue = DownloadQueue(jobs)
+    updates = updates_module.UpdateChecker(
+        module_mgr, module_manager_module.MODULES_DIR, updates_module.UPDATES_PATH,
+        config.get("content_list_url") or content_list.DEFAULT_URL,
+    )
+
     app.config.update(
         APP_CONFIG=config,
         SAVE_CONFIG=save_config,
         REGISTRY=registry,
         MODULE_MGR=module_mgr,
         DOWNLOADER=downloader,
-        JOBS=JobTracker(),
+        JOBS=jobs,
+        QUEUE=queue,
+        INSTALLER=Installer(downloader, module_mgr, queue, tile_server, updates),
+        UPDATES=updates,
+        SHARED=shared_sets_module.SharedSets(shared_sets_module.SHARED_DIR),
+        VISITORS={},
         HOTSPOT_MGR=hotspot_mgr,
         TILE_SERVER=tile_server,
         USAGE=UsageTracker(),
@@ -67,9 +89,11 @@ def create_app(config: dict, save_config) -> Flask:
 
     from core.blueprints.admin import bp as admin_bp
     from core.blueprints.portal import bp as portal_bp
+    from core.blueprints.teacher import bp as teacher_bp
 
     app.register_blueprint(portal_bp)
     app.register_blueprint(admin_bp, url_prefix="/admin")
+    app.register_blueprint(teacher_bp, url_prefix="/teacher")
 
     @app.context_processor
     def _inject_version():
@@ -80,18 +104,31 @@ def create_app(config: dict, save_config) -> Flask:
 
     @app.context_processor
     def _inject_i18n():
-        # `t()` closes over the live `config` dict (the same object every
-        # route reads/writes via current_app.config["APP_CONFIG"]), so a
-        # language change in Settings takes effect on the very next
-        # request - no restart needed, since this re-reads config["language"]
-        # fresh on every single request rather than capturing it once here.
-        def t(key: str, **kwargs) -> str:
-            return translate(key, config.get("language", DEFAULT_LANGUAGE), **kwargs)
+        # Read fresh on every request, so a language change shows at once.
         return {
-            "t": t,
-            "current_lang": config.get("language", DEFAULT_LANGUAGE),
+            "t": web.t,
+            "current_lang": web.current_lang(),
             "supported_languages": SUPPORTED_LANGUAGES,
         }
+
+    @app.template_filter("size")
+    def _size(value):
+        """1536000000 -> "1.4 GB"."""
+        value = float(value or 0)
+        for unit in ("B", "KB", "MB"):
+            if value < 1024:
+                return f"{value:.0f} {unit}"
+            value /= 1024
+        return f"{value:.1f} GB"
+
+    @app.template_filter("ago")
+    def _ago(epoch):
+        hours = int(max(time.time() - epoch, 0) // 3600)
+        if hours < 1:
+            return web.t("common.just_now")
+        if hours < 48:
+            return web.t("common.hours_ago", count=hours)
+        return web.t("common.days_ago", count=hours // 24)
 
     @app.before_request
     def _first_run_gate():

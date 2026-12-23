@@ -1,0 +1,22 @@
+{% extends "portal/_layout.html" %}
+{% block title %}{{ set.title }}{% endblock %}
+{% block content %}
+<h1>🗂️ {{ set.title }}</h1>
+{% if set.description %}<p class="muted">{{ set.description }}</p>{% endif %}
+
+{% if not items %}<div class="card"><p>{{ t('visitor.set_empty') }}</p></div>{% endif %}
+
+<div class="stack">
+  {% for item in items %}
+  <div class="card">
+    <div class="item-row">
+      <span class="grow item-title">{{ item.title }}</span>
+      <a class="btn" href="{{ item.url }}" target="_blank">{{ t('common.open') }}</a>
+    </div>
+    {% if item.kind == 'image' %}<img class="media" src="{{ item.url }}" alt="{{ item.title }}" loading="lazy" />{% endif %}
+    {% if item.kind == 'video' %}<video class="media" src="{{ item.url }}" controls preload="metadata"></video>{% endif %}
+    {% if item.kind == 'audio' %}<audio class="media" src="{{ item.url }}" controls preload="metadata"></audio>{% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endblock %}

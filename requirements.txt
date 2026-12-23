@@ -10,3 +10,4 @@ pmtiles>=3.8.0             # reads remote pmtiles archives for self-serve map ex
 pypdf>=6.0.0               # extracts text from uploaded PDFs for search (core/pdf_reader.py), no vendor binary
 pystray>=0.19.5           # system tray icon (Open Portal / Open Admin / Quit)
 Pillow>=12.0.0             # tray icon image loading
+segno>=1.6                # draws the QR codes on the join poster and shared sets, pure Python

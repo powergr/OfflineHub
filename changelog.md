@@ -2,7 +2,48 @@
 
 ## Unreleased
 
-- Added a PC check to the Offline Assistant tab. One button reads RAM, CPU
+### A simpler product
+
+- New visitor home page: one search box and tiles named after what you want to
+  do. Search covers encyclopedias, books, documents, maps and shared files.
+- The admin has four pages: Home, Content, Help and Settings. The Modules,
+  Hotspot and Services pages are gone. Memory is now freed automatically.
+- First-run setup asks your language, country and how many people will join.
+- Ready-made collections for English, Spanish, French and German.
+- Teacher corner, opened with a PIN. A teacher shares files and articles as a
+  set, with its own QR code.
+- Join poster with two QR codes, one for the Wi-Fi and one for the library.
+- Router guide with a diagram, for more than 8 people.
+- Copy the whole library to another PC with a USB drive.
+- The helper can be open to everyone, to teachers only, or switched off.
+
+### Downloads and updates
+
+- Downloads are checked against published checksums.
+- The app looks for updates once a day. It lists them with their size and
+  downloads nothing until you say yes.
+- An update keeps the old version working until the new one is ready.
+- A small content list on GitHub can add items without a new app release.
+- Searching the Kiwix library lets you pick the language.
+- The world map is now cut from the Protomaps daily build, like country maps.
+
+### Fixes
+
+- A resumed download could continue with a newer file and end up damaged.
+- Every download left a second copy on disk.
+- A failed update could remove the content it was meant to replace.
+- The world map download failed, because its file no longer exists online.
+- Searching with a full question often found nothing.
+- Accented words were split apart in search.
+- "Wikipedia (Mini)" was wrongly described as top articles only.
+- Maps could stay partly blank, because tiles got lost when asked for together.
+- The helper sometimes carried on past its answer with made-up questions.
+- Admin pages stalled for seconds while the helper read a long question.
+- Start with Windows could save a program path that does not exist.
+
+### Also in this release
+
+- Added a PC check for the offline helper. One button reads RAM, CPU
   cores, and free disk space. It also times a short memory test. The result is
   a 0 to 100 score and a recommended assistant model for that PC. Models the PC
   cannot run show a short reason, such as not enough RAM. The score is a rough

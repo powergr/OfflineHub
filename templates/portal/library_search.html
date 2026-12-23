@@ -1,0 +1,22 @@
+{% extends "portal/_layout.html" %}
+{% block title %}{{ t('common.search') }}{% endblock %}
+{% block content %}
+{% include "portal/_search_box.html" %}
+
+{% if query and not groups %}
+<p>{{ t('portal.no_results_for', query=query) }}</p>
+{% endif %}
+
+{% for group in groups %}
+<h2>{{ emoji.get(group.shelf, '📖') }} {{ group.source or t('visitor.shared_with_you') }}</h2>
+<ul class="results">
+  {% for result in group.results %}
+  <li>
+    <a href="{{ result.url }}">{{ result.title }}</a>
+    {% if result.snippet %}<span class="muted">{{ result.snippet }}</span>{% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% if group.more_url %}<p><a href="{{ group.more_url }}">{{ t('visitor.more_results') }}</a></p>{% endif %}
+{% endfor %}
+{% endblock %}

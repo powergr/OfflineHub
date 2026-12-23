@@ -15,8 +15,11 @@ import os
 import shutil
 import sqlite3
 import threading
+import time
+from datetime import date
 from shutil import copy2, rmtree
 
+from core.paths import BASE_DIR, MODULES_DIR
 from core.pdf_reader import PdfReader
 from core.registry import ContentRegistry
 from core.zim_reader import ZimReader
@@ -48,8 +51,6 @@ def _detect_mbtiles_format(path: str) -> str:
         return "raster"
     return "vector" if row and row[0] == "pbf" else "raster"
 
-BASE_DIR    = r"C:\OfflineHub"
-MODULES_DIR = os.path.join(BASE_DIR, "modules")
 
 VALID_TYPES = {"zim", "mbtiles", "llm", "pdf"}
 
@@ -82,6 +83,20 @@ class ModuleManager:
         self.registry = registry
         self._llm_loaded_module: str | None = None
         self._llm_lock = threading.Lock()
+        self._llm_last_used = 0.0
+
+    def unload_idle_llm(self, idle_seconds: int = 900) -> bool:
+        """Frees the helper's memory once it has sat unused for a while."""
+        with self._llm_lock:
+            folder = self._llm_loaded_module
+            if not folder or time.monotonic() - self._llm_last_used < idle_seconds:
+                return False
+            engine = self.registry.get_handle(folder)
+            if engine is not None and getattr(engine, "busy", False):
+                return False
+            self.registry.unload(folder)
+            self._llm_loaded_module = None
+            return True
 
     # ── Listing ───────────────────────────────────────────────────────────────
 
@@ -91,7 +106,7 @@ class ModuleManager:
             return results
         for folder in sorted(os.listdir(MODULES_DIR)):
             mod_dir = os.path.join(MODULES_DIR, folder)
-            if not os.path.isdir(mod_dir):
+            if folder.startswith(".") or not os.path.isdir(mod_dir):
                 continue
             manifest_path = os.path.join(mod_dir, "manifest.json")
             if os.path.exists(manifest_path):
@@ -221,30 +236,21 @@ class ModuleManager:
             shutil.copytree(manifest_dir, dest)
             self.open_module(safe_name, data)
 
-    def install_from_download(self, key: str, item: dict, downloaded_path: str, replace: bool = False):
+    # A downloaded file is MOVED into place, never copied, so it sits on disk
+    # once. The new install is prepared beside the old one and swapped in only
+    # when it is complete: a failure leaves the old content untouched.
+
+    def install_from_download(self, key: str, item: dict, downloaded_path: str,
+                              replace: bool = False, before_swap=None):
         """
         A single-file catalogue download (ZIM) finished. Install it as a
         module. `item["url"]` (the exact resolved download URL used) is
-        recorded as the manifest's "source_url" - the admin Modules page
-        compares this against the catalogue's CURRENT resolved URL to tell
-        whether a newer snapshot has since been published, without needing
-        to store a separate version number Kiwix doesn't expose directly.
-        `replace=True` (used by the "update" flow) removes an existing
-        install of the same key first instead of raising.
+        recorded as the manifest's "source_url"; the update check compares it
+        with the address Kiwix currently publishes. `replace=True` (the
+        "update" flow) swaps out an existing install of the same key.
+        `before_swap(key)` lets the caller release anything else holding the
+        old files open.
         """
-        mod_dir = os.path.join(MODULES_DIR, key)
-        if os.path.exists(mod_dir):
-            if not replace:
-                raise FileExistsError(
-                    f"'{key}' is already installed. Remove it first if you want to replace it."
-                )
-            self.remove(key)
-        os.makedirs(os.path.join(mod_dir, "content"), exist_ok=True)
-
-        dest_file = os.path.join(mod_dir, "content", os.path.basename(downloaded_path))
-        if downloaded_path != dest_file:
-            copy2(downloaded_path, dest_file)
-
         manifest = {
             "name":        item["name"],
             "emoji":       item["emoji"],
@@ -252,14 +258,105 @@ class ModuleManager:
             "description": item.get("description", ""),
             "source_url":  item.get("url"),
         }
-        with open(os.path.join(mod_dir, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
+        for field in ("opds_name", "opds_flavour", "lang", "shelf"):
+            if item.get(field):
+                manifest[field] = item[field]
+        self._install_single_file(key, manifest, downloaded_path, replace, before_swap)
+
+    def install_map_from_download(self, key: str, item: dict, downloaded_path: str,
+                                  replace: bool = False, before_swap=None,
+                                  build_date: str | None = None):
+        """A catalogue map (mbtiles) finished - install it as a module.
+        build_date says which daily build it was cut from, if it was."""
+        manifest = {
+            "name":        item["name"],
+            "emoji":       item["emoji"],
+            "type":        "mbtiles",
+            "format":      _detect_mbtiles_format(downloaded_path),
+            "description": item.get("description", ""),
+            "source_url":  item.get("url"),
+        }
+        if build_date:
+            manifest.update(source="protomaps_daily_build", build_date=build_date)
+        self._install_single_file(key, manifest, downloaded_path, replace, before_swap)
+
+    def install_extracted_map(self, iso: str, name: str, mbtiles_path: str,
+                              replace: bool = False, before_swap=None,
+                              build_date: str | None = None) -> str:
+        """
+        A country map (core/map_extract.py's extraction from Protomaps' daily
+        build) finished - install it as a module. Uses a "country_<iso>" key,
+        distinct from the old curated "map_<region>" keys. Returns the key.
+        """
+        key = f"country_{iso.lower()}"
+        manifest = {
+            "name":        f"Map: {name}",
+            "emoji":       "🗺️",
+            "type":        "mbtiles",
+            "format":      _detect_mbtiles_format(mbtiles_path),
+            "description": f"Self-serve extract of {name} from Protomaps' daily basemap build.",
+            "source":      "protomaps_daily_build",
+            "iso":         iso,
+            "build_date":  build_date or date.today().strftime("%Y%m%d"),
+        }
+        self._install_single_file(key, manifest, mbtiles_path, replace, before_swap,
+                                  filename=f"{key}.mbtiles")
+        return key
+
+    def _install_single_file(self, key, manifest, source_path, replace, before_swap,
+                             filename=None):
+        mod_dir = os.path.join(MODULES_DIR, key)
+        if os.path.exists(mod_dir) and not replace:
+            raise FileExistsError(
+                f"'{key}' is already installed. Remove it first if you want to replace it."
+            )
+
+        os.makedirs(MODULES_DIR, exist_ok=True)
+        # Dot-folders are skipped by list_modules(), so a half-built install
+        # never shows up.
+        staging = os.path.join(MODULES_DIR, f".new-{key}")
+        retired = os.path.join(MODULES_DIR, f".old-{key}")
+        rmtree(staging, ignore_errors=True)
+        rmtree(retired, ignore_errors=True)
+        os.makedirs(os.path.join(staging, "content"))
+        staged_file = os.path.join(staging, "content", filename or os.path.basename(source_path))
+
+        try:
+            shutil.move(source_path, staged_file)
+            with open(os.path.join(staging, "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(manifest, f, indent=2)
+
+            if os.path.exists(mod_dir):
+                self.registry.unload(key)
+                if before_swap:
+                    before_swap(key)
+                try:
+                    os.rename(mod_dir, retired)
+                except OSError as exc:
+                    raise RuntimeError(
+                        "The old copy is in use right now, so it was kept. "
+                        "Try the update again in a moment."
+                    ) from exc
+                try:
+                    os.rename(staging, mod_dir)
+                except OSError:
+                    os.rename(retired, mod_dir)
+                    raise
+                rmtree(retired, ignore_errors=True)
+            else:
+                os.rename(staging, mod_dir)
+        except BaseException:
+            # Hand the download back so a retry does not fetch it again.
+            if os.path.exists(staged_file) and not os.path.exists(source_path):
+                shutil.move(staged_file, source_path)
+            rmtree(staging, ignore_errors=True)
+            raise
 
         self.open_module(key, manifest)
 
-    def install_map_from_download(self, key: str, item: dict, downloaded_path: str, replace: bool = False):
-        """A single-file catalogue download (mbtiles map) finished - install
-        it as a module. See install_from_download for "source_url"/"replace"."""
+    def install_llm_from_download(self, key: str, item: dict, downloaded_dir: str,
+                                  replace: bool = False):
+        """A multi-file LLM model download finished. Install it as an llm module."""
         mod_dir = os.path.join(MODULES_DIR, key)
         if os.path.exists(mod_dir):
             if not replace:
@@ -267,68 +364,6 @@ class ModuleManager:
                     f"'{key}' is already installed. Remove it first if you want to replace it."
                 )
             self.remove(key)
-        os.makedirs(os.path.join(mod_dir, "content"), exist_ok=True)
-
-        dest_file = os.path.join(mod_dir, "content", os.path.basename(downloaded_path))
-        if downloaded_path != dest_file:
-            copy2(downloaded_path, dest_file)
-
-        manifest = {
-            "name":        item["name"],
-            "emoji":       item["emoji"],
-            "type":        "mbtiles",
-            "format":      _detect_mbtiles_format(dest_file),
-            "description": item.get("description", ""),
-            "source_url":  item.get("url"),
-        }
-        with open(os.path.join(mod_dir, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
-
-        self.open_module(key, manifest)
-
-    def install_extracted_map(self, iso: str, name: str, mbtiles_path: str) -> str:
-        """
-        A self-serve country map (core/map_extract.py's live, in-app
-        extraction from Protomaps' daily build) finished - install it as a
-        module. Uses a "country_<iso>" key, distinct from MAPS_CATALOGUE's
-        "map_<region>" keys, so extracting e.g. France here can never
-        collide with the existing hand-curated map_france pack. Returns the
-        installed folder key.
-        """
-        key = f"country_{iso.lower()}"
-        mod_dir = os.path.join(MODULES_DIR, key)
-        if os.path.exists(mod_dir):
-            raise FileExistsError(
-                f"'{key}' is already installed. Remove it first if you want to replace it."
-            )
-        os.makedirs(os.path.join(mod_dir, "content"), exist_ok=True)
-
-        dest_file = os.path.join(mod_dir, "content", f"{key}.mbtiles")
-        if mbtiles_path != dest_file:
-            shutil.move(mbtiles_path, dest_file)
-
-        manifest = {
-            "name":        f"Map: {name}",
-            "emoji":       "🗺️",
-            "type":        "mbtiles",
-            "format":      _detect_mbtiles_format(dest_file),
-            "description": f"Self-serve extract of {name} from Protomaps' daily basemap build.",
-            "source":      "protomaps_daily_build",
-            "iso":         iso,
-        }
-        with open(os.path.join(mod_dir, "manifest.json"), "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=2)
-
-        self.open_module(key, manifest)
-        return key
-
-    def install_llm_from_download(self, key: str, item: dict, downloaded_dir: str):
-        """A multi-file LLM model download finished. Install it as an llm module."""
-        mod_dir = os.path.join(MODULES_DIR, key)
-        if os.path.exists(mod_dir):
-            raise FileExistsError(
-                f"'{key}' is already installed. Remove it first if you want to replace it."
-            )
         content_dir = os.path.join(mod_dir, "content")
         os.makedirs(mod_dir, exist_ok=True)
 
@@ -340,6 +375,7 @@ class ModuleManager:
             "emoji":       item.get("emoji", "🤖"),
             "type":        "llm",
             "description": item.get("description", ""),
+            "revision":    item.get("revision"),
         }
         with open(os.path.join(mod_dir, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2)
@@ -445,6 +481,7 @@ class ModuleManager:
         """
         from core.llm_engine import LLMEngine  # imported lazily: heavy dependency
 
+        self._llm_last_used = time.monotonic()
         existing = self.registry.get_handle(folder)
         if existing is not None:
             return existing
@@ -543,9 +580,10 @@ def _reconstruct_manifest(folder: str, mod_dir: str) -> dict | None:
             "iso":         iso.lower(),
         }
     else:
-        from core.downloader import CATALOGUE, LLM_CATALOGUE, MAPS_CATALOGUE
+        from core.downloader import CATALOGUE, LLM_CATALOGUE, MAPS_CATALOGUE, RETIRED_MAP_NAMES
         catalogue_item = CATALOGUE.get(folder) or MAPS_CATALOGUE.get(folder) or LLM_CATALOGUE.get(folder)
-        name = catalogue_item["name"] if catalogue_item else folder.replace("_", " ").title()
+        name = catalogue_item["name"] if catalogue_item else (
+            RETIRED_MAP_NAMES.get(folder) or folder.replace("_", " ").title())
         description = catalogue_item.get("description", "") if catalogue_item else (
             "Recovered module: manifest.json was missing or unreadable, "
             "rebuilt from the content still on disk."

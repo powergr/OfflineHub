@@ -6,9 +6,19 @@ what students connect to over the hotspot. Serves ZIM content in-process
 
 import re
 
-from flask import Blueprint, Response, abort, current_app, jsonify, redirect, render_template, request, send_file, url_for
+import os
+import time
 
+from flask import (
+    Blueprint, Response, abort, current_app, jsonify, redirect, render_template,
+    request, send_file, session, url_for,
+)
+
+from core import connect
+from core.i18n import SUPPORTED_LANGUAGES
+from core.library_search import article_url, module_shelf, search_library
 from core.retrieval import retrieve
+from core.web import LANG_COOKIE
 
 bp = Blueprint("portal", __name__)
 
@@ -33,18 +43,165 @@ def _usage():
     return current_app.config["USAGE"]
 
 
+def _shared():
+    return current_app.config["SHARED"]
+
+
+@bp.before_request
+def _note_visitor():
+    """Remembers which other devices have used the library lately, so the
+    admin's home page can say whether people are getting through."""
+    ip = request.remote_addr
+    if ip and ip not in ("127.0.0.1", "::1") and ip not in connect.list_addresses():
+        visitors = current_app.config["VISITORS"]
+        if len(visitors) < 1000 or ip in visitors:
+            visitors[ip] = time.time()
+
+
+# ── What a visitor can open ──────────────────────────────────────────────────
+
+SHELVES = ("lookup", "books", "health", "maps", "science", "videos", "code", "travel",
+           "files", "helper")
+SHELF_EMOJI = {"lookup": "🔎", "books": "📖", "health": "🩺", "maps": "🗺️", "science": "🧪",
+               "videos": "🎬", "code": "💻", "travel": "🧭", "files": "🗂️", "helper": "💬"}
+
+
+def _helper_allowed() -> bool:
+    audience = current_app.config["APP_CONFIG"].get("helper_audience", "everyone")
+    if audience == "off":
+        return False
+    if audience == "teachers":
+        from core.blueprints.teacher import is_teacher
+        return is_teacher()
+    return True
+
+
+def _shelves() -> dict[str, list[tuple[str, dict]]]:
+    """{shelf: [(module id, manifest)]} with only things that really open."""
+    module_mgr, registry = _module_mgr(), _registry()
+    shelves: dict[str, list] = {}
+    for folder, data in module_mgr.list_modules():
+        if registry.get_status(folder) == "error":
+            continue
+        if data.get("type") == "llm" and not _helper_allowed():
+            continue
+        shelves.setdefault(module_shelf(folder, data), []).append((folder, data))
+    return shelves
+
+
+def _open_url(folder: str, data: dict) -> str:
+    kind = data.get("type", "zim")
+    if kind == "llm":
+        return url_for("portal.chat_page", module_id=folder)
+    if kind == "pdf":
+        return url_for("portal.pdf_view", module_id=folder)
+    return url_for("portal.content_index", module_id=folder)
+
+
 # ── Home page ─────────────────────────────────────────────────────────────────
 
 @bp.route("/")
 def index():
-    return render_template("portal/index.html")
+    shelves, sets = _shelves(), _shared().list()
+    tiles = []
+    for shelf in SHELVES:
+        modules = shelves.get(shelf, [])
+        if not modules and not (shelf == "files" and sets):
+            continue
+        # A tile with just one thing behind it opens that thing directly.
+        if len(modules) == 1 and shelf not in ("maps", "files"):
+            url = _open_url(*modules[0])
+        else:
+            url = url_for("portal.shelf_page", shelf=shelf)
+        tiles.append({"shelf": shelf, "emoji": SHELF_EMOJI[shelf], "url": url})
+    return render_template("portal/index.html", tiles=tiles, sets=sets)
+
+
+@bp.route("/shelf/<shelf>")
+def shelf_page(shelf):
+    if shelf not in SHELVES:
+        abort(404)
+    modules = []
+    for folder, data in _shelves().get(shelf, []):
+        entry = {"id": folder, "name": data.get("name", folder), "emoji": data.get("emoji", "📖"),
+                 "description": data.get("description", ""), "type": data.get("type", "zim")}
+        if entry["type"] != "mbtiles":
+            entry["url"] = _open_url(folder, data)
+        else:
+            entry.update(_map_details(folder, data))
+        modules.append(entry)
+    return render_template(
+        "portal/shelf.html", shelf=shelf, emoji=SHELF_EMOJI[shelf], modules=modules,
+        sets=_shared().list() if shelf == "files" else [],
+    )
+
+
+@bp.route("/search")
+def search():
+    query = request.args.get("q", "")[:200].strip()
+    groups = search_library(query, _module_mgr(), _shared())
+    return render_template("portal/library_search.html", query=query, groups=groups,
+                           emoji=SHELF_EMOJI | {"shared": "🗂️"})
+
+
+@bp.route("/set/<set_id>")
+def set_page(set_id):
+    data = _shared().get(set_id)
+    if not data:
+        abort(404)
+    installed = {folder for folder, _ in _module_mgr().list_modules()}
+    items = []
+    for item in data["items"]:
+        if item["type"] == "article":
+            if item["module"] in installed:
+                items.append({**item, "url": article_url(item["module"], item["path"])})
+        else:
+            items.append({**item, "url": url_for("portal.set_file", set_id=set_id,
+                                                 name=item["file"])})
+    return render_template("portal/set.html", set=data, items=items)
+
+
+_SET_MIMETYPES = {
+    ".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8", ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp",
+    ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".m4a": "audio/mp4",
+    ".ogg": "audio/ogg",
+}
+
+
+@bp.route("/set/<set_id>/file/<name>")
+def set_file(set_id, name):
+    path = _shared().file_path(set_id, name)
+    if not path:
+        abort(404)
+    mimetype = _SET_MIMETYPES.get(os.path.splitext(name)[1], "application/octet-stream")
+    # conditional=True gives Range support, so videos can be skipped through.
+    response = send_file(path, mimetype=mimetype, conditional=True)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@bp.route("/connect-help")
+def connect_help():
+    return render_template("portal/connect_help.html")
+
+
+@bp.route("/lang/<code>")
+def set_language(code):
+    target = request.args.get("next", "/")
+    # Only ever back to a page on this hub.
+    if not target.startswith("/") or target.startswith("//") or "\\" in target:
+        target = "/"
+    response = redirect(target)
+    if code in SUPPORTED_LANGUAGES:
+        response.set_cookie(LANG_COOKIE, code, max_age=365 * 24 * 3600, samesite="Lax")
+    return response
 
 
 @bp.route("/api/modules")
 def api_modules():
     module_mgr = _module_mgr()
     registry = _registry()
-    tile_server = _tile_server()
     result = {}
     for folder, data in module_mgr.list_modules():
         status = registry.get_status(folder)
@@ -57,51 +214,38 @@ def api_modules():
             "format":      data.get("format", "raster"),
         }
         if entry["type"] == "mbtiles":
-            meta = tile_server.metadata(folder)
-
-            # Lets the frontend fitBounds() to wherever this map actually
-            # covers, instead of guessing a center from the module name -
-            # added after confirming any non-Cyprus/London map rendered as
-            # a blank background (the default [10, 50] view sits outside
-            # most curated extracts).
-            bounds_str = meta.get("bounds", "")
-            parts = bounds_str.split(",")
-            if len(parts) == 4:
-                try:
-                    entry["bounds"] = [float(p) for p in parts]
-                except ValueError:
-                    pass
-
-            # Without this, the frontend's vector source has no maxzoom of
-            # its own and MapLibre assumes tiles exist all the way to z22 -
-            # confirmed live to matter: zooming in past a map's real max
-            # zoom requested tiles that don't exist, got 404s, and rendered
-            # nothing there instead of MapLibre's normal behavior of
-            # upscaling the deepest tile it actually has. A real gap opening
-            # up in the middle of an otherwise-fine map (not just at the
-            # edges) is what that looks like to a student.
-            try:
-                entry["maxzoom"] = int(meta.get("maxzoom", 0)) or None
-            except (TypeError, ValueError):
-                pass
-
-            # The .mbtiles file's own metadata table always carries a real
-            # "format" ("pbf" for vector, "png"/"jpg"/"webp" for raster) per
-            # the MBTiles spec - trust that over the manifest's stored value
-            # when it's available. Confirmed live to matter: manual "Raw
-            # file" installs (ModuleManager.install_from_raw_file) used to
-            # guess vector-vs-raster from whether the filename happened to
-            # contain the word "vector," which is wrong for most real
-            # files, and the frontend then requested the wrong tile URL
-            # (e.g. .png for actual vector/pbf data), rendering a
-            # completely blank map with no error anywhere.
-            mbtiles_format = meta.get("format")
-            if mbtiles_format == "pbf":
-                entry["format"] = "vector"
-            elif mbtiles_format in ("png", "jpg", "jpeg", "webp"):
-                entry["format"] = "raster"
+            entry.update(_map_details(folder, data))
         result[folder] = entry
     return jsonify(result)
+
+
+def _map_details(folder: str, data: dict) -> dict:
+    """What the map viewer needs to know, read from the file's own metadata."""
+    meta = _tile_server().metadata(folder)
+    details = {"format": data.get("format", "raster")}
+
+    # Lets the viewer jump to wherever this map actually covers.
+    parts = meta.get("bounds", "").split(",")
+    if len(parts) == 4:
+        try:
+            details["bounds"] = [float(p) for p in parts]
+        except ValueError:
+            pass
+
+    # Without this the viewer asks for tiles deeper than the map goes and
+    # shows blank gaps instead of enlarging the deepest tile it has.
+    try:
+        details["maxzoom"] = int(meta.get("maxzoom", 0)) or None
+    except (TypeError, ValueError):
+        pass
+
+    # The file's own "format" is more reliable than the manifest's: asking
+    # for .png tiles from a vector map draws nothing, with no error.
+    if meta.get("format") == "pbf":
+        details["format"] = "vector"
+    elif meta.get("format") in ("png", "jpg", "jpeg", "webp"):
+        details["format"] = "raster"
+    return details
 
 
 @bp.route("/api/ip")
@@ -120,7 +264,8 @@ def track_open(module_id):
     explicitly instead; content_index()/chat_page() below record their own
     opens directly since they ARE real page loads.
     """
-    _usage().record_open(module_id)
+    if _module_mgr().get_manifest(module_id) is not None:
+        _usage().record_open(module_id)
     return ("", 204)
 
 
@@ -290,7 +435,7 @@ def tile_pbf(module, z, x, y):
 @bp.route("/chat/<module_id>")
 def chat_page(module_id):
     manifest = _module_mgr().get_manifest(module_id)
-    if manifest is None or manifest.get("type") != "llm":
+    if manifest is None or manifest.get("type") != "llm" or not _helper_allowed():
         abort(404)
     _usage().record_open(module_id)
     return render_template("portal/chat.html", module_id=module_id, module=manifest)
@@ -299,7 +444,7 @@ def chat_page(module_id):
 @bp.route("/api/chat/<module_id>/stream", methods=["POST"])
 def chat_stream(module_id):
     manifest = _module_mgr().get_manifest(module_id)
-    if manifest is None or manifest.get("type") != "llm":
+    if manifest is None or manifest.get("type") != "llm" or not _helper_allowed():
         abort(404)
 
     body = request.get_json(silent=True) or {}
@@ -334,7 +479,8 @@ def chat_stream(module_id):
     # raises) - a search hiccup must degrade to "answered without
     # grounding," never break the chat reply outright.
     try:
-        context = retrieve(prompt, _module_mgr(), _module_mgr().list_modules())
+        context = retrieve(prompt, _module_mgr(), _module_mgr().list_modules(),
+                           documents=_shared().pdf_documents())
     except Exception:
         context = []
 

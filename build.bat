@@ -63,7 +63,7 @@ if not exist "main.dist\OfflineHub.exe" (
 if exist "main.dist\onnxruntime-genai.dll" del "main.dist\onnxruntime-genai.dll"
 
 echo.
-echo Copying templates/, assets/, translations/, and VERSION into main.dist
+echo Copying templates/, assets/, translations/, VERSION and content-list.json into main.dist
 echo (none of these are Python imports, so Nuitka won't bundle them itself -
 echo and main.dist needs to be directly runnable for the smoke test below,
 echo before the installer would otherwise be the only thing that adds them)...
@@ -72,6 +72,7 @@ xcopy /E /I /Y assets main.dist\assets >nul
 xcopy /E /I /Y translations main.dist\translations >nul
 xcopy /E /I /Y core\data main.dist\core\data >nul
 copy /Y VERSION main.dist\VERSION >nul
+copy /Y content-list.json main.dist\content-list.json >nul
 
 echo.
 echo ===================================================

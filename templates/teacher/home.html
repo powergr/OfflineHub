@@ -1,0 +1,35 @@
+{% extends "portal/_layout.html" %}
+{% block title %}{{ t('teacher.title') }}{% endblock %}
+{% block content %}
+<h1>🍎 {{ t('teacher.title') }}</h1>
+<p class="muted">{{ t('teacher.intro') }}</p>
+<p style="margin-top: 8px;"><a href="/connect-help">{{ t('connect.router_link') }}</a></p>
+
+<h2>{{ t('teacher.new_set') }}</h2>
+<div class="card">
+  <form method="post" action="{{ url_for('teacher.create_set') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+    <label for="title">{{ t('teacher.set_name') }}</label>
+    <input type="text" id="title" name="title" maxlength="80" required />
+    <label for="description">{{ t('teacher.set_description') }}</label>
+    <input type="text" id="description" name="description" maxlength="300" />
+    <button type="submit" style="margin-top: 16px;">{{ t('teacher.create') }}</button>
+  </form>
+</div>
+
+<h2>{{ t('teacher.your_sets') }}</h2>
+{% if not sets %}<p class="muted">{{ t('teacher.no_sets') }}</p>{% endif %}
+<div class="stack">
+  {% for set in sets %}
+  <div class="card item-row">
+    <div class="grow">
+      <div class="item-title">{{ set.title }}</div>
+      <div class="muted">{{ t('teacher.item_count', count=set['items'] | length) }}</div>
+    </div>
+    <a class="btn" href="{{ url_for('teacher.edit_set', set_id=set.id) }}">{{ t('teacher.edit') }}</a>
+    <a class="btn secondary" href="{{ url_for('portal.set_page', set_id=set.id) }}">{{ t('teacher.view') }}</a>
+  </div>
+  {% endfor %}
+</div>
+<p style="margin-top: 24px;"><a href="{{ url_for('teacher.logout') }}">{{ t('nav.logout') }}</a></p>
+{% endblock %}

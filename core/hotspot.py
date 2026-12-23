@@ -5,16 +5,16 @@ Strategy:
   1. Try the Windows 10/11 WinRT Mobile Hotspot API via PowerShell.
   2. Fall back to the legacy 'netsh wlan hosted network' command.
   Both methods require admin rights. If not running as admin, the manager
-  offers to relaunch the app with UAC elevation.
+  says how to start it that way.
 """
 
 import os
 import re
-import sys
 import ctypes
-import socket
 import subprocess
 from typing import Tuple
+
+from core import connect
 
 # All console-app subprocesses (powershell.exe, netsh.exe, arp.exe) must be
 # started with CREATE_NO_WINDOW. Otherwise, since this app itself runs
@@ -100,26 +100,6 @@ def is_admin() -> bool:
         return False
 
 
-def restart_as_admin():
-    """
-    Relaunch the current process with UAC elevation.
-    When running from source, uses pythonw.exe to avoid a console window.
-    When running as a frozen EXE, relaunches the same EXE (already windowless).
-    """
-    if getattr(sys, "frozen", False):
-        exe  = sys.executable
-        args = ""
-    else:
-        # Prefer pythonw.exe (no console window) over python.exe
-        py_dir = os.path.dirname(sys.executable)
-        pythonw = os.path.join(py_dir, "pythonw.exe")
-        exe  = pythonw if os.path.exists(pythonw) else sys.executable
-        args = " ".join(f'"{a}"' for a in sys.argv)
-
-    # SW_SHOWDEFAULT = 10 lets the new window decide; works for both GUI and EXE
-    ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, args, None, 10)
-
-
 class HotspotManager:
 
     def __init__(self, config: dict):
@@ -133,8 +113,8 @@ class HotspotManager:
             return (
                 False,
                 "Administrator rights are required to start the hotspot.\n\n"
-                "Click 'Restart as Admin' in the Hotspot tab, or right-click "
-                "OfflineHub.exe and choose 'Run as administrator'."
+                "Close OfflineHub, then right-click it and choose "
+                "'Run as administrator'."
             )
 
         ssid = self.config["hotspot"].get("ssid", "SchoolHub")
@@ -172,35 +152,9 @@ class HotspotManager:
         return self._running
 
     def get_local_ip(self) -> str:
-        """
-        Return the IP address students should actually connect to.
-
-        On a machine with both an internet uplink (Ethernet/Wi-Fi station)
-        and an active hotspot, those are two different adapters on two
-        different subnets. Confirmed live: Ethernet at 172.20.147.29,
-        hotspot AP at 192.168.137.1. The naive "connect a UDP socket to
-        8.8.8.8 and read the source address" trick always returns whichever
-        adapter has the default route (the internet uplink), which is
-        exactly the one address a phone connected to the hotspot cannot
-        reach. Prefer the hotspot's own subnet (same 192.168.137.0/24
-        convention _HOTSPOT_SUBNET_PREFIX already assumes in
-        list_connected_devices below) when it's present.
-        """
-        try:
-            addrs = socket.gethostbyname_ex(socket.gethostname())[2]
-        except Exception:
-            addrs = []
-
-        for addr in addrs:
-            if addr.startswith(_HOTSPOT_SUBNET_PREFIX):
-                return addr
-
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.connect(("8.8.8.8", 80))
-                return s.getsockname()[0]
-        except Exception:
-            return "127.0.0.1"
+        """The address people should actually connect to (see core/connect.py)."""
+        using_hotspot = self._running or self.config.get("connect_mode") == "hotspot"
+        return connect.primary_address(using_hotspot)
 
     def list_connected_devices(self) -> list[str]:
         """

@@ -1,9 +1,13 @@
 # Offline Knowledge Hub
 
-A self-contained Windows application. It serves Wikipedia, Project Gutenberg,
-offline maps, and a small offline LLM chat assistant. Students access it over
-a local Wi-Fi hotspot or LAN. No internet is required after setup. No vendor
-binaries need downloading or placing by hand.
+A Windows app that turns one PC into a library any phone can open. It serves
+encyclopedias, books, maps, shared files and an optional offline chat helper.
+People use it over the PC's hotspot or a router. No internet is needed after
+setup.
+
+**Up to 8 people can connect with just the PC. More than that needs a
+router.** The router does not need internet. The app draws the steps at
+`/connect-help`.
 
 The running version always comes from the [`VERSION`](VERSION) file. See
 [Recent Changes](#recent-changes) at the bottom of this file for what changed.
@@ -15,32 +19,37 @@ The running version always comes from the [`VERSION`](VERSION) file. See
 ```bash
 hub/
 ├── main.py                  # Entry point: boots the Flask app + tray icon
+├── content-list.json        # What belongs in each collection
 ├── requirements.txt
 ├── build.bat                # 1-click build script (Nuitka + Inno Setup)
 ├── installer.iss            # Inno Setup configuration script
 │
 ├── core/
-│   ├── app_factory.py       # Builds the single Flask app (portal + admin)
-│   ├── auth.py               # Admin password hashing
-│   ├── registry.py           # Tracks loaded modules' in-process handles
-│   ├── module_manager.py     # Install / remove / open content modules
-│   ├── downloader.py         # Resumable downloads + live Kiwix catalogue
-│   ├── zim_reader.py         # Reads .zim files in-process (libzim)
-│   ├── llm_engine.py         # Small offline chat model (onnxruntime-genai)
-│   ├── tileserver.py         # SQLite MBTiles tile server
-│   ├── hotspot.py            # Windows hotspot (WinRT + netsh fallback)
-│   ├── jobs.py                # Background download/install progress tracking
+│   ├── app_factory.py       # Builds the single Flask app
+│   ├── web.py               # Language, CSRF and login lockout helpers
+│   ├── module_manager.py    # Install / remove / open content
+│   ├── installer.py         # From "add this" to installed and checked
+│   ├── downloader.py        # Resumable, checked downloads + Kiwix catalogue
+│   ├── content_list.py      # Reads and refreshes content-list.json
+│   ├── updates.py           # Finds newer content. It never downloads
+│   ├── jobs.py              # One-at-a-time download queue and progress
+│   ├── connect.py           # Addresses, QR codes, hotspot places
+│   ├── shared_sets.py       # Teacher sets
+│   ├── library_search.py    # One search over everything
+│   ├── transfer.py          # Copy the library to and from a USB drive
+│   ├── zim_reader.py        # Reads .zim files in-process (libzim)
+│   ├── map_extract.py       # Cuts maps from the Protomaps daily build
+│   ├── tileserver.py        # SQLite MBTiles tile server
+│   ├── llm_engine.py        # Small offline chat model (onnxruntime-genai)
+│   ├── hotspot.py           # Windows hotspot (WinRT + netsh fallback)
 │   └── blueprints/
-│       ├── portal.py         # Public, LAN-facing routes (students)
-│       └── admin.py          # Password-gated setup/management routes
+│       ├── portal.py        # Public pages for visitors
+│       ├── teacher.py       # Teacher corner, opened with a PIN
+│       └── admin.py         # Password-gated setup and management
 │
-├── templates/
-│   ├── portal/               # Student-facing pages (home, ZIM search, chat)
-│   └── admin/                # Setup wizard + ongoing admin pages
-│
-└── assets/
-    ├── icons/hub.ico
-    └── portal/vendor/maplibre-gl/   # Vendored locally, no CDN at runtime
+├── templates/               # portal/, teacher/ and admin/ pages
+├── translations/            # English, Spanish, French and German
+└── assets/portal/           # Styles, scripts and the vendored map viewer
 ```
 
 There is no `vendor/` folder. Wikipedia and Gutenberg content is read
@@ -80,73 +89,55 @@ pip install -r requirements-dev.txt
 python -m pytest tests/ -v
 ```
 
-Covers the highest-risk logic: password hashing, the content registry, and
-the downloader. The downloader tests include resumable downloads, checksum
-verification, and mocked HTTP. No real network calls are made. Also covers
-module install and remove. This includes a regression test for a real
-zip-slip vulnerability found and fixed in `install_from_zip`. A crafted ZIP
-could write files outside the modules folder. That's a real risk, since
-Manual Install accepts uploads from any device on the hotspot. GitHub
-Actions (`.github/workflows/test.yml`) runs this suite on every push and PR.
+The tests cover downloads, installs, updates, search, sharing, USB copy and
+every page for all three roles. Download tests run against a small web server
+on this PC. Anything that would change Windows, the network or the tray is
+faked. Search and reading tests build real, tiny ZIM, map and PDF files.
+No real network calls are made. GitHub Actions
+(`.github/workflows/test.yml`) runs the suite on every push and PR.
 
 ---
 
 ## How Content Works
 
-| Module type | Engine                           | Notes                                                                                    |
-| ----------- | -------------------------------- | ---------------------------------------------------------------------------------------- |
-| `zim`       | `libzim` (in-process)            | Wikipedia, Gutenberg, Khan Academy, or any Kiwix ZIM. No subprocess, no port per module. |
-| `mbtiles`   | sqlite (in-process)              | Offline vector/raster maps, served straight from the `.mbtiles` file.                    |
-| `llm`       | `onnxruntime-genai` (in-process) | A small offline chat model. Model weights download like content, not as a vendor binary. |
+| Module type | Engine                           | Notes                                              |
+| ----------- | -------------------------------- | -------------------------------------------------- |
+| `zim`       | `libzim` (in-process)            | Wikipedia, books, or any Kiwix ZIM                 |
+| `mbtiles`   | sqlite (in-process)              | Offline maps, served straight from the file        |
+| `pdf`       | `pypdf` (in-process)             | Your own documents, searchable page by page        |
+| `llm`       | `onnxruntime-genai` (in-process) | The offline helper, downloaded like other content  |
 
-ZIM downloads are resolved live against Kiwix's OPDS catalog
-(`https://library.kiwix.org/catalog/v2/entries`) instead of a hardcoded
-filename. Kiwix rotates dated snapshot names and deletes old ones, so a
-hardcoded URL eventually 404s. The Admin panel's "Discover Content" search
-box lets you search the entire live Kiwix library. That's not limited to the
-curated quick-start list.
+### Adding content
 
-The curated quick-start list (`core/downloader.py`'s `CATALOGUE`) covers
-grades 1 through high school. **Wikipedia** (mini) and **Gutenberg**
-(literature) cover general reference. **Vikidia** (a kids' encyclopedia for
-~8-13 year olds) suits younger readers. **Wikipedia Simple English** works
-well for ESL readers too. **PhET Simulations** (interactive science/math)
-and **Wikibooks** (textbooks/study guides) suit middle and high school. All
-were checked against the live Kiwix catalog, not assumed from memory.
+Go to **Admin → Content**. Pick a ready-made collection, **Essentials** or
+**Full library**, in your language. The app shows the real size and whether it
+fits. It offers a map of your country and a small world map too. Single items
+and a search of the whole Kiwix library sit under **Advanced**.
 
-Khan Academy is deliberately **not** in the curated quick-start list. The
-current Kiwix library only publishes a single ~180GB "all" ZIM for it. No
-small subject-specific version exists anymore. Use the search box if you
-still want it. The real size is shown before you download.
+Downloads wait in a queue and run one at a time. Any of them can be
+cancelled.
 
-The Offline Maps tab also has a "Search for a Country" box. Unlike the
-six curated regional packs above, this extracts a chosen country's
-tiles live. The source is Protomaps' free daily global basemap build
-(`core/map_extract.py`). It writes straight into a local `.mbtiles`
-file. No vendor binary is involved. The `pmtiles` Python package's
-`Reader` accepts any byte-range-capable source. So the extraction uses
-plain HTTP Range requests instead. It avoids the `go-pmtiles` CLI a
-build-time-only dev tool (`tools/build_map_packs.py`) uses for the
-curated packs. Very large countries automatically get a lower max
-zoom. That keeps the download a reasonable size.
+### Where it comes from, and how it stays current
 
-The shown size is an estimate, not an exact figure. Real byte size
-varies by how much of a country's box is empty ocean. Dense
-urban data pushes it the other way. Kiwix's own reported sizes
-are exact, by contrast. The time estimate is more reliable. It comes
-from a real throughput measurement against the live source server, not
-a guess. A large country can still take 20-30+ minutes, since that
-server rate-limits regardless of concurrency. Any download, including
-a country map, can be cancelled mid-way from its own progress bar.
+| Content                 | Source                        | Staying current                      |
+| ----------------------- | ----------------------------- | ------------------------------------ |
+| Encyclopedias and books | The live Kiwix catalogue      | The newest file is asked for by name |
+| Maps                    | The Protomaps daily build     | A refresh is offered after 90 days   |
+| Helper model            | Hugging Face, one fixed build | Moves when `content-list.json` does  |
 
-Once a module is installed, its Quick Start / Offline Assistant button
-changes. It switches to a disabled "✓ Installed" state instead of offering
-Download again. Re-downloading over an already-installed module used to
-fail with a raw Windows file-in-use error. That happened because the
-running app holds that module's file open in memory. Installing is also
-refused server-side for the same reason. This applies even if you hit the
-API directly. Remove the module first (Admin → Modules → Remove) if you
-actually want to replace it.
+Kiwix and Hugging Face files are compared with their published checksums. A
+file that fails is thrown away.
+
+The app looks for updates once a day when it has internet. **Nothing is
+downloaded until the admin says yes.** The old version keeps working until the
+new one has arrived and passed its check.
+
+`content-list.json` names what belongs in each collection. The app reads the
+copy on the `master` branch once a day. It ships with its own copy as well.
+The list may add Kiwix items, but it cannot point the app at other websites.
+
+Maps of large countries get less detail, to keep them a reasonable size. The
+size and time shown before a map download are estimates.
 
 ---
 
@@ -166,12 +157,12 @@ needed. Built with `tools/build_companion_pack.py`.
 
 ---
 
-## Adding Custom Modules
+## Adding Your Own Files
 
-Open the **Admin panel** (`/admin`, password-gated) → **Modules**:
+Open **Admin → Content** and find the section for your own files:
 
-- **Raw file**: a `.zim` or `.mbtiles` file already on this PC (type a path)
-  or uploaded from another device on the hotspot.
+- **Single files**: a `.zim`, `.mbtiles` or `.pdf`, uploaded or given as a
+  path on this PC.
 - **ZIP module**: a `manifest.json` + `content/` folder, zipped up, for
   granular control:
 
@@ -202,14 +193,14 @@ my_module/
 
 ---
 
-## The Offline LLM
+## The Offline Helper
 
-Go to **Admin → Modules → Offline Assistant** and click Download. This
-pulls a pre-tested model straight from Hugging Face. It installs as a
-`type: "llm"` module. **Phi-4-mini** (~4.9GB, Microsoft, MIT license) is the
-recommended default. The smaller Qwen2.5 0.5B option that used to be here
-was removed. Its answers were too weak to be useful in practice. Chat with
-the installed model from the student portal at `/chat/<module-id>`.
+Go to **Admin → Content** and press **Set up the helper**. The app checks the
+PC and picks a model it can run. You can also choose one under **Advanced**.
+**Phi-4-mini** (~4.9GB, Microsoft, MIT license) is the usual pick. The helper
+can be open to everyone, to teachers only, or switched off.
+
+The helper searches your documents and the library before it answers.
 
 A standalone zip of just the Phi-4-mini model is also available, for testing
 or a first install without a 4.9GB admin-panel download:
@@ -228,9 +219,23 @@ same approach as any other custom module (see above). The curated one-click
 model is defined in `core/downloader.py`'s `LLM_CATALOGUE` / `LLM_REPO` /
 `LLM_SUBFOLDER`. Swap in a different default there if you want.
 
-Inference runs on CPU and is serialized one request at a time. It's meant
-for a handful of students at once, not a classroom all chatting
-simultaneously.
+It runs on the CPU and answers one person at a time. An answer can take a
+minute. Treat it as an extra, not the main way to find things.
+
+---
+
+## Teacher Corner
+
+Set a PIN under **Admin → Home** to switch it on. A teacher then opens
+`/teacher` and makes a set of files and library articles. The set appears on
+the home page with its own QR code. Visitors need no accounts.
+
+---
+
+## Copy to Another PC
+
+**Admin → Content → Advanced** can copy the whole library to a USB drive. The
+other PC reads it from there and needs no internet. Passwords are not copied.
 
 ---
 
@@ -243,13 +248,13 @@ network simultaneously. Windows calls this **Mobile Hotspot**.
 2. Set a network name and password, toggle it on
 3. Connect another device to that network and open `http://<your-laptop-IP>:8000`
 
-Your laptop's IP is shown on the portal home page, or run `ipconfig` and
-look for the Wi-Fi adapter address.
+**Admin → Home** shows the address and two QR codes to print. One joins the
+Wi-Fi and the other opens the library.
 
 **Hardware requirement:** your Wi-Fi adapter must support hosted networks
 (virtually all modern adapters do). If the WinRT API fails, the hub falls
-back to `netsh wlan hostednetwork`. If both fail, the error appears in the
-Hotspot tab of the Admin panel.
+back to `netsh wlan hostednetwork`. If both fail, the error appears on the
+Admin home page. A router works as well.
 
 ---
 
@@ -257,12 +262,12 @@ Hotspot tab of the Admin panel.
 
 Open `http://<hub-ip>:8000/admin` (password-gated after first-run setup).
 
-| Page     | Purpose                                      |
-| -------- | -------------------------------------------- |
-| Modules  | Download content, add files/ZIPs, remove     |
-| Hotspot  | Configure SSID / password, toggle hotspot    |
-| Services | View loaded modules, unload to free memory   |
-| Settings | Portal port, boot autostart, change password |
+| Page     | Purpose                                                        |
+| -------- | -------------------------------------------------------------- |
+| Home     | Is it ready, how to connect, join poster, updates, teacher PIN |
+| Content  | Collections, maps, your files, the helper, USB copy            |
+| Help     | Common problems and the router diagram                         |
+| Settings | Port, start with Windows, password, diagnostics                |
 
 ---
 
@@ -312,37 +317,12 @@ source.
 
 For all the changes check **[Changelog](https://github.com/powergr/OfflineHub/blob/master/changelog.md)**
 
-## 0.3.1
+## 0.3.2
 
-- Added nine Quick Start items: five programming reference ZIMs, MedlinePlus,
-  Project Euler, Wikivoyage, and TED-Ed. The five reference ZIMs cover Python,
-  JavaScript, C++, HTML, and CSS. TED-Ed needed real video streaming, not just
-  a full download first. Content serving now supports real HTTP Range
-  requests for that.
-- Added category tabs to Quick Start: General Reference, Languages, Subjects,
-  Programming, and more. The list had grown to 23 items and needed real
-  grouping.
-- Added support for uploading a school's own PDF material. Manual Install now
-  accepts `.pdf` files, not just `.zim`/`.mbtiles`/`.zip`. A PDF opens in the
-  browser's own built-in viewer. Full-text search works across every page.
-- Fixed the whole admin panel freezing while the assistant replied. A real
-  admin report showed it, not just the chat page freezing. The model had no
-  CPU thread limit, using every core. Inference now leaves one core free for
-  the OS and Flask.
-- Fixed Quit taking nearly 25 seconds even with the hotspot off.
-  `HotspotManager.stop()` used to always run its full PowerShell and netsh
-  sequence. It now skips that work when the hotspot was never started.
-- Fixed a silent, unattended uninstall being able to hang forever. That mode
-  is used by IT staff deploying across many school PCs. The keep-modules
-  prompt now only shows up interactively. A silent uninstall now defaults to
-  keeping content instead.
-- Completed a full security review of the whole codebase, not just a diff.
-  Every finding it surfaced got fixed. The most serious: an unauthenticated
-  path to full admin takeover. That chained into remote code execution, run
-  by this elevated app. Also fixed two path-traversal bugs, one reachable
-  with no login. And two XSS holes, plus a missing CSRF layer everywhere.
-  Two more unrelated bugs were found and fixed along the way. A removed map
-  could leave its file locked on Windows. Two chat models could load into
-  memory at once. Every fix has a real regression test; 229 tests pass now.
+- A simpler design: one search box, plain tiles and four admin pages.
+- Ready-made collections in four languages, with real sizes.
+- Teacher corner, join poster with QR codes, router guide and USB copy.
+- Every download is now checked. Updates are offered and wait for a yes.
+- Fixed damaged resumed downloads, double disk use and a broken world map.
 
 ## LICENCE MIT

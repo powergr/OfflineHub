@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "collections": {
+    "en": {
+      "essentials": ["wikipedia_en_simple_full", "vikidia_en", "wiktionary_en_simple", "wikipedia_en_medicine"],
+      "full": [
+        "wikipedia_en_simple_full", "vikidia_en", "wiktionary_en_simple", "wikipedia_en_medicine",
+        "wikipedia_en_mini", "gutenberg_literature_en", "wikibooks_en", "wikivoyage_en",
+        "phet_simulations", "medlineplus"
+      ]
+    },
+    "es": {
+      "essentials": ["wikipedia_es_top", "vikidia_es", "wikipedia_es_medicine", "wiktionary_es"],
+      "full": [
+        "wikipedia_es_top", "vikidia_es", "wikipedia_es_medicine", "wiktionary_es",
+        "wikipedia_es_full", "gutenberg_es", "wikibooks_es", "wikivoyage_es", "phet_es"
+      ]
+    },
+    "fr": {
+      "essentials": ["wikipedia_fr_top", "vikidia_fr", "wikipedia_fr_medicine"],
+      "full": [
+        "wikipedia_fr_top", "vikidia_fr", "wikipedia_fr_medicine", "wiktionary_fr",
+        "wikipedia_fr_full", "gutenberg_fr", "wikibooks_fr", "wikivoyage_fr", "phet_fr"
+      ]
+    },
+    "de": {
+      "essentials": ["wikipedia_de_top", "klexikon_de", "wikipedia_de_medicine", "wiktionary_de"],
+      "full": [
+        "wikipedia_de_top", "klexikon_de", "wikipedia_de_medicine", "wiktionary_de",
+        "wikipedia_de_mini", "gutenberg_de", "wikibooks_de", "wikivoyage_de", "phet_de"
+      ]
+    }
+  }
+}

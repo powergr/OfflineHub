@@ -50,13 +50,48 @@ _STOPWORDS = {
     "about", "as", "by", "from", "this", "that", "these", "those", "there", "here",
     "hi", "hey", "hello", "thanks", "thank", "please", "ok", "okay", "yes", "no",
     "today", "now", "just", "get", "got", "like", "want", "know", "tell", "have", "has", "had",
+    # Words that say how to answer, not what about.
+    "answer", "explain", "describe", "give", "write", "list", "name", "say", "short", "briefly",
+    "sentence", "sentences", "word", "words", "one", "two", "three", "some", "few", "more",
 }
-_WORD_RE = re.compile(r"[a-zA-Z]+")
+# Letters in any alphabet, so "volcán" or "Äpfel" stay one word.
+_WORD_RE = re.compile(r"[^\W\d_]+")
 
 
 def _significant_terms(query: str) -> set[str]:
     words = _WORD_RE.findall(query.lower())
     return {w for w in words if len(w) > 2 and w not in _STOPWORDS}
+
+
+def search_any(reader, query: str, count: int) -> list[tuple[str, str]]:
+    """
+    Full-text search that still finds something for a whole question. The
+    book's own search wants every word to match, so "what is a volcano"
+    finds nothing. Try all the words first, then the key words, then each
+    key word on its own, longest first.
+    """
+    terms = _significant_terms(query)
+    ordered = [w for w in dict.fromkeys(_WORD_RE.findall(query.lower())) if w in terms]
+    hits = list(reader.search(query, count=count))
+    if not hits and ordered:
+        hits = list(reader.search(" ".join(ordered), count=count))
+        for word in sorted(ordered, key=len, reverse=True):
+            if len(hits) >= count:
+                break
+            hits += [h for h in reader.search(word, count=count) if h not in hits]
+    exact = _exact_titles(reader, [query.strip().lower(), *ordered])
+    return (exact + [h for h in hits if h not in exact])[:count]
+
+
+def _exact_titles(reader, names: list[str]) -> list[tuple[str, str]]:
+    """Articles whose title is exactly one of `names`."""
+    suggest = getattr(reader, "suggest", None)
+    found = []
+    if suggest:
+        for name in dict.fromkeys(names):
+            found += [hit for hit in suggest(name, count=5)
+                      if hit[0].lower() == name and hit not in found]
+    return found
 
 
 def _is_relevant(query_terms: set[str], title: str, snippet: str) -> bool:
@@ -85,9 +120,11 @@ def _is_relevant(query_terms: set[str], title: str, snippet: str) -> bool:
     )
 
 
-def retrieve(query: str, module_mgr, installed_modules: list[tuple[str, dict]]) -> list[dict]:
+def retrieve(query: str, module_mgr, installed_modules: list[tuple[str, dict]],
+             documents: list | None = None) -> list[dict]:
     """
-    Searches every installed zim-type module with a full-text index for
+    Searches documents (installed PDFs plus `documents`, a list of
+    (title, PdfReader)) and every zim-type module with a full-text index for
     `query`. Returns up to MAX_TOTAL_RESULTS {"module_name", "title",
     "snippet"} dicts, best-effort: a module that fails to open or search
     is skipped rather than raised, since retrieval augmenting a chat reply
@@ -97,7 +134,25 @@ def retrieve(query: str, module_mgr, installed_modules: list[tuple[str, dict]]) 
     if not query_terms:
         return []  # a query with no real content words has nothing to ground
 
+    # Local material comes first: someone put it here for these readers.
+    documents = list(documents or [])
+    for folder, data in installed_modules:
+        if data.get("type") != "pdf":
+            continue
+        try:
+            documents.append((data.get("name", folder), module_mgr.get_pdf_reader(folder)))
+        except Exception:
+            logger.exception("Could not open document '%s'", folder)
+
     results = []
+    for title, reader in documents:
+        try:
+            for page, snippet in reader.search_terms(query_terms, max_results=1):
+                results.append({"module_name": title, "title": f"page {page}", "snippet": snippet})
+        except Exception:
+            logger.exception("Search failed for document '%s'", title)
+    results = results[:MAX_RESULTS_PER_MODULE]
+
     for folder, data in installed_modules:
         if data.get("type") != "zim":
             continue
@@ -108,7 +163,7 @@ def retrieve(query: str, module_mgr, installed_modules: list[tuple[str, dict]]) 
         if not reader.has_search:
             continue
         try:
-            hits = reader.search(query, count=MAX_RESULTS_PER_MODULE)
+            hits = search_any(reader, query, MAX_RESULTS_PER_MODULE)
         except Exception:
             logger.exception("Search failed for module '%s'", folder)
             continue

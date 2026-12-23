@@ -9,9 +9,11 @@ import glob
 import gzip
 import os
 import sqlite3
+import threading
 from functools import lru_cache
 
-MODULES_DIR = r"C:\OfflineHub\modules"
+from core.paths import MODULES_DIR
+
 
 
 class TileServer:
@@ -22,6 +24,9 @@ class TileServer:
 
     def __init__(self):
         self._connections: dict[str, sqlite3.Connection] = {}
+        # A map viewer asks for many tiles at once, and one connection used
+        # by several threads at the same moment returns empty or wrong rows.
+        self._lock = threading.RLock()
 
     # ── Public ────────────────────────────────────────────────────────────────
 
@@ -30,23 +35,23 @@ class TileServer:
         Fetch a single tile from the named module's .mbtiles file.
         Returns raw tile bytes or None if not found.
         """
-        conn = self._get_connection(module)
-        if conn is None:
-            return None
-
         # MBTiles uses TMS y-axis (origin at bottom-left); XYZ tiles
         # (used by Leaflet / browsers) have origin at top-left.
         y_tms = (2 ** z - 1) - y
 
-        try:
-            cursor = conn.execute(
-                "SELECT tile_data FROM tiles "
-                "WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?",
-                (z, x, y_tms)
-            )
-            row = cursor.fetchone()
-        except sqlite3.Error:
-            return None
+        with self._lock:
+            conn = self._get_connection(module)
+            if conn is None:
+                return None
+            try:
+                cursor = conn.execute(
+                    "SELECT tile_data FROM tiles "
+                    "WHERE zoom_level = ? AND tile_column = ? AND tile_row = ?",
+                    (z, x, y_tms)
+                )
+                row = cursor.fetchone()
+            except sqlite3.Error:
+                return None
 
         if not row:
             return None
@@ -64,14 +69,15 @@ class TileServer:
 
     def metadata(self, module: str) -> dict:
         """Return the metadata table as a dict (name, format, bounds…)."""
-        conn = self._get_connection(module)
-        if conn is None:
-            return {}
-        try:
-            rows = conn.execute("SELECT name, value FROM metadata").fetchall()
-            return dict(rows)
-        except sqlite3.Error:
-            return {}
+        with self._lock:
+            conn = self._get_connection(module)
+            if conn is None:
+                return {}
+            try:
+                rows = conn.execute("SELECT name, value FROM metadata").fetchall()
+                return dict(rows)
+            except sqlite3.Error:
+                return {}
 
     # ── Connection pool ───────────────────────────────────────────────────────
 
@@ -107,21 +113,22 @@ class TileServer:
         connection open and rmtree() hit a Windows PermissionError on the
         still-locked file.
         """
-        conn = self._connections.pop(module, None)
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        with self._lock:
+            conn = self._connections.pop(module, None)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def close_all(self):
-        for conn in self._connections.values():
-            try:
-                conn.close()
-            except Exception:
-                pass
-        self._connections.clear()
-        self._connections.clear()
+        with self._lock:
+            for conn in self._connections.values():
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._connections.clear()
 
 
 def _is_gzipped(data: bytes) -> bool:

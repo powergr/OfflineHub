@@ -1,0 +1,63 @@
+{% extends "portal/_layout.html" %}
+{% block title %}{{ t('shelf.' ~ shelf) }}{% endblock %}
+{% block head %}
+{% if shelf == 'maps' %}
+<link href="{{ url_for('static', filename='vendor/maplibre-gl/maplibre-gl.css') }}" rel="stylesheet" />
+<script src="{{ url_for('static', filename='vendor/maplibre-gl/maplibre-gl.js') }}"></script>
+<style>
+  #map-overlay { display: none; position: fixed; inset: 0; z-index: 9999; background: var(--bg); flex-direction: column; }
+  #map-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 18px; background: var(--surface); border-bottom: 1px solid var(--border); }
+  #map-container { flex: 1; width: 100%; }
+  html.big-text body { zoom: 1; }  /* map touch positions break when zoomed */
+  html.big-text .wrap { font-size: 1.2em; }
+</style>
+{% endif %}
+{% endblock %}
+{% block content %}
+<h1>{{ emoji }} {{ t('shelf.' ~ shelf) }}</h1>
+
+{% if not modules and not sets %}
+<div class="card"><p>{{ t('visitor.empty') }}</p></div>
+{% endif %}
+
+<div class="stack">
+  {% for set in sets %}
+  <a class="tile" href="{{ url_for('portal.set_page', set_id=set.id) }}">
+    <span class="tile-name">🗂️ {{ set.title }}</span>
+    {% if set.description %}<span class="tile-desc">{{ set.description }}</span>{% endif %}
+  </a>
+  {% endfor %}
+
+  {% for m in modules %}
+  <div class="card item-row">
+    <span class="tile-emoji">{{ m.emoji }}</span>
+    <div class="grow">
+      <div class="item-title">{{ m.name }}</div>
+      <div class="muted">{{ m.description }}</div>
+    </div>
+    {% if m.type == 'mbtiles' %}
+      <button type="button" data-open-map="{{ m.id }}" data-map-name="{{ m.name }}" data-map-format="{{ m.format }}"
+              data-map-bounds="{{ m.bounds | tojson if m.bounds else '' }}" data-map-maxzoom="{{ m.maxzoom or '' }}">{{ t('portal.open_map') }}</button>
+    {% elif m.type == 'llm' %}
+      <a class="btn" href="{{ m.url }}">{{ t('common.chat') }}</a>
+    {% else %}
+      <a class="btn" href="{{ m.url }}" target="_blank">{{ t('common.open') }}</a>
+      {% if m.type == 'pdf' %}<a class="btn secondary" href="{{ url_for('portal.pdf_search', module_id=m.id) }}">{{ t('common.search') }}</a>{% endif %}
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+
+{% if shelf == 'maps' %}
+<div id="map-overlay">
+  <div id="map-header">
+    <h3 id="map-title">{{ t('portal.map_default_title') }}</h3>
+    <button type="button" class="danger" onclick="closeMap()">{{ t('portal.close_map') }} ✖</button>
+  </div>
+  <div id="map-container"></div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+{% if shelf == 'maps' %}<script src="{{ url_for('static', filename='map.js') }}"></script>{% endif %}
+{% endblock %}

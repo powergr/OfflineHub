@@ -77,7 +77,8 @@
 
       @media (max-width: 860px) {
         .shell { flex-direction: column; }
-        nav { width: 100%; height: auto; position: static; flex-direction: row; overflow-x: auto; padding: 12px; }
+        nav { width: 100%; height: auto; position: static; flex-direction: row; flex-wrap: wrap; padding: 10px; }
+        nav .nav-link { flex: 1 0 auto; justify-content: center; gap: 6px; padding: 9px 10px; }
         nav .brand, nav .spacer, nav .nav-divider, nav .nav-foot { display: none; }
         main { padding: 24px 20px 40px; }
       }
@@ -88,10 +89,9 @@
     {% if request.endpoint not in ('admin.login', 'admin.setup') and session.get('admin_authed') %}
     <div class="shell">
       <nav>
-        <div class="brand">🏫 {{ t('app.brand_short') }}</div>
-        <a href="{{ url_for('admin.modules') }}" class="nav-link {{ 'active' if request.endpoint == 'admin.modules' }}"><span class="ic">📦</span> {{ t('nav.modules') }}</a>
-        <a href="{{ url_for('admin.hotspot') }}" class="nav-link {{ 'active' if request.endpoint == 'admin.hotspot' }}"><span class="ic">📡</span> {{ t('nav.hotspot') }}</a>
-        <a href="{{ url_for('admin.services') }}" class="nav-link {{ 'active' if request.endpoint == 'admin.services' }}"><span class="ic">🛠</span> {{ t('nav.services') }}</a>
+        <div class="brand">📚 {{ t('app.brand_short') }}</div>
+        <a href="{{ url_for('admin.home') }}" class="nav-link {{ 'active' if request.endpoint == 'admin.home' }}"><span class="ic">🏠</span> {{ t('nav.home') }}</a>
+        <a href="{{ url_for('admin.content') }}" class="nav-link {{ 'active' if request.endpoint == 'admin.content' }}"><span class="ic">📚</span> {{ t('nav.content') }}</a>
         <a href="{{ url_for('admin.help_page') }}" class="nav-link {{ 'active' if request.endpoint == 'admin.help_page' }}"><span class="ic">❓</span> {{ t('nav.help') }}</a>
         <a href="{{ url_for('admin.settings') }}" class="nav-link {{ 'active' if request.endpoint == 'admin.settings' }}"><span class="ic">⚙️</span> {{ t('nav.settings') }}</a>
         <div class="spacer"></div>

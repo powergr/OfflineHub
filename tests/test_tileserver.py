@@ -58,3 +58,30 @@ def test_close_all_clears_every_cached_connection(server):
 
     ts.close_all()
     assert ts._connections == {}
+
+
+def test_many_tiles_at_once_all_arrive(tmp_path, monkeypatch):
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    import core.tileserver as tileserver_module
+
+    content = tmp_path / "big" / "content"
+    content.mkdir(parents=True)
+    db = sqlite3.connect(content / "big.mbtiles")
+    db.execute("create table metadata (name text, value text)")
+    db.execute("create table tiles (zoom_level int, tile_column int, tile_row int, tile_data blob)")
+    db.execute("create unique index t on tiles (zoom_level, tile_column, tile_row)")
+    db.executemany("insert into tiles values (4, ?, ?, ?)",
+                   [(x, y, f"{x}-{y}".encode() * 500) for x in range(16) for y in range(16)])
+    db.commit()
+    db.close()
+    monkeypatch.setattr(tileserver_module, "MODULES_DIR", str(tmp_path))
+
+    wanted = [(x, y) for x in range(16) for y in range(16)] * 4
+    for _round in range(5):
+        server = tileserver_module.TileServer()
+        with ThreadPoolExecutor(8) as pool:
+            got = list(pool.map(lambda t: server.get_tile("big", 4, t[0], 15 - t[1]), wanted))
+        assert got == [f"{x}-{y}".encode() * 500 for x, y in wanted]
+        server.close_all()

@@ -1,0 +1,16 @@
+{% extends "portal/_layout.html" %}
+{% block title %}{{ t('connect.heading') }}{% endblock %}
+{% block content %}
+<h1>{{ t('connect.heading') }}</h1>
+<p>{{ t('connect.intro') }}</p>
+<p style="margin: 18px 0;">{% include "portal/_router_diagram.html" %}</p>
+<ol class="steps">
+  <li>{{ t('connect.step_cable') }}</li>
+  <li>{{ t('connect.step_hotspot_off') }}</li>
+  <li>{{ t('connect.step_join') }}</li>
+  <li>{{ t('connect.step_scan') }}</li>
+</ol>
+<div class="card" style="margin-top: 18px;">
+  <p>{{ t('connect.what_to_buy') }}</p>
+</div>
+{% endblock %}
