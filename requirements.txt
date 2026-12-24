@@ -1,13 +1,18 @@
 # Offline Knowledge Hub: Python dependencies
 # Install with: pip install -r requirements.txt
+#
+# Versions are exact on purpose. A release build must use the same versions
+# that were tested. To upgrade, change a number here, run the tests, then
+# check a built OfflineHub.exe.
 
-requests>=2.31.0
-flask>=3.1.0
-werkzeug>=3.1.0
-libzim>=3.13.0            # reads .zim files in-process, no kiwix-serve.exe needed
-onnxruntime-genai>=0.15.2 # small offline LLM inference, no vendor binary needed
-pmtiles>=3.8.0             # reads remote pmtiles archives for self-serve map extraction (core/map_extract.py)
-pypdf>=6.0.0               # extracts text from uploaded PDFs for search (core/pdf_reader.py), no vendor binary
-pystray>=0.19.5           # system tray icon (Open Portal / Open Admin / Quit)
-Pillow>=12.0.0             # tray icon image loading
-segno>=1.6                # draws the QR codes on the join poster and shared sets, pure Python
+requests==2.34.2
+flask==3.1.3
+werkzeug==3.1.9
+libzim==4.1.0              # reads .zim files in-process, no kiwix-serve.exe needed
+onnxruntime-genai==0.20.0  # small offline LLM inference, no vendor binary needed
+onnxruntime==1.32.0        # used by onnxruntime-genai, and build.bat bundles it
+pmtiles==3.8.2             # reads remote pmtiles archives for self-serve map extraction (core/map_extract.py)
+pypdf==7.4.2               # extracts text from uploaded PDFs for search (core/pdf_reader.py), no vendor binary
+pystray==0.19.5            # system tray icon (Open Portal / Open Admin / Quit)
+Pillow==13.0.0             # tray icon image loading
+segno==1.6.6               # draws the QR codes on the join poster and shared sets, pure Python

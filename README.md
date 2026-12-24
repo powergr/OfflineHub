@@ -71,7 +71,7 @@ With PowerShell:
 
 # 2. Install dependencies (including Nuitka for building)
 pip install -r requirements.txt
-pip install nuitka
+pip install nuitka==4.4.4
 
 # 3. Run from source
 python main.py
@@ -277,7 +277,7 @@ This project avoids antivirus false-positives (common with PyInstaller) by
 using two tools. **Nuitka** compiles the code to standard C executables.
 **Inno Setup** then packages everything into a Windows installer.
 
-1. **Nuitka & C Compiler**: `pip install nuitka` (it prompts to download a
+1. **Nuitka & C Compiler**: `pip install nuitka==4.4.4` (it prompts to download a
    MinGW compiler on first run).
 2. **Inno Setup 6**: install from [jrsoftware.org](https://jrsoftware.org/isdl.php)
    to `C:\Program Files (x86)\Inno Setup 6\`.

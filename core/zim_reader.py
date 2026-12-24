@@ -2,14 +2,16 @@
 ZimReader: reads a .zim file in-process via libzim, replacing the old
 kiwix-serve.exe subprocess. No port, no process, no vendor binary.
 
-libzim API used here (verified against libzim 3.13.0 on Windows/cp314):
+libzim API used here (verified against libzim 4.1.0 on Windows/cp314):
   Archive(path) -> .has_main_entry, .main_entry, .has_fulltext_index,
                     .get_entry_by_path(path), .has_entry_by_path(path)
   Entry         -> .path, .title, .is_redirect, .get_redirect_entry(), .get_item()
   Item          -> .path, .mimetype, .content (memoryview), .size
   Searcher(archive).search(Query().set_query(text)) -> Search
-  Search        -> .getEstimatedMatches(), .getResults(start, count) -> iterable of paths
-  SuggestionSearcher(archive).suggest(text) -> SuggestionSearch (same .getResults shape)
+  Search        -> .get_estimated_matches(), .get_results(start, count) -> SearchResult
+                   objects, each with .path and .title
+  SuggestionSearcher(archive).suggest(text) -> SuggestionSearch, whose
+                   .get_results(start, count) still gives plain paths
 """
 
 import html
@@ -17,7 +19,7 @@ import re
 
 from libzim.reader import Archive
 from libzim.search import Query, Searcher
-from libzim import SuggestionSearcher
+from libzim.suggestion import SuggestionSearcher
 
 _MAX_REDIRECT_HOPS = 10
 
@@ -104,9 +106,9 @@ class ZimReader:
             return []
         search = self._searcher.search(Query().set_query(query))
         results = []
-        for path in search.getResults(start, count):
-            entry = self._archive.get_entry_by_path(path)
-            results.append((entry.title, path))
+        for found in search.get_results(start, count):
+            entry = self._archive.get_entry_by_path(found.path)
+            results.append((entry.title, found.path))
         return results
 
     def get_text_snippet(self, path: str, max_chars: int = 600) -> str:
@@ -139,7 +141,7 @@ class ZimReader:
             return []
         suggestion = self._suggester.suggest(query)
         results = []
-        for path in suggestion.getResults(0, count):
+        for path in suggestion.get_results(0, count):
             entry = self._archive.get_entry_by_path(path)
             results.append((entry.title, path))
         return results

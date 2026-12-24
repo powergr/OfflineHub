@@ -40,6 +40,10 @@
 - The helper sometimes carried on past its answer with made-up questions.
 - Admin pages stalled for seconds while the helper read a long question.
 - Start with Windows could save a program path that does not exist.
+- Search would have failed in the next build, because a new version of
+  libzim renamed its search methods.
+- Builds now use exact library versions, so a new release of a library
+  cannot break them without warning.
 
 ### Also in this release
 
