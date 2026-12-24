@@ -317,12 +317,13 @@ source.
 
 For all the changes check **[Changelog](https://github.com/powergr/OfflineHub/blob/master/changelog.md)**
 
-## 0.3.2
+## 0.4.0
 
 - A simpler design: one search box, plain tiles and four admin pages.
 - Ready-made collections in four languages, with real sizes.
 - Teacher corner, join poster with QR codes, router guide and USB copy.
 - Every download is now checked. Updates are offered and wait for a yes.
 - Fixed damaged resumed downloads, double disk use and a broken world map.
+- Upgrading now keeps your admin password and settings.
 
 ## LICENCE MIT

@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## Unreleased
+## 0.4.0
 
 ### A simpler product
 
@@ -40,12 +40,15 @@
 - The helper sometimes carried on past its answer with made-up questions.
 - Admin pages stalled for seconds while the helper read a long question.
 - Start with Windows could save a program path that does not exist.
-- Search would have failed in the next build, because a new version of
-  libzim renamed its search methods.
+- Installing a newer version reset the admin password and all settings.
+
+### Building
+
+- Moved to libzim 4, onnxruntime-genai 0.20, pypdf 7 and Pillow 13.
 - Builds now use exact library versions, so a new release of a library
   cannot break them without warning.
 
-### Also in this release
+## 0.3.2
 
 - Added a PC check for the offline helper. One button reads RAM, CPU
   cores, and free disk space. It also times a short memory test. The result is

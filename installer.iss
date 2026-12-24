@@ -32,8 +32,9 @@ Source: "main.dist\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs cre
 ;    libzim and onnxruntime-genai are plain pip dependencies bundled by Nuitka.
 Source: "assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 
-; 3. Default Config
-Source: "config.json"; DestDir: "{app}"; Flags: ignoreversion
+; 3. Default Config. Only for a first install: on an upgrade, this file holds
+;    the admin password and every setting, so it must never be replaced.
+Source: "config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist
 
 ; 4. Uninstall helper script (stops the hotspot before files are removed;
 ;    see [UninstallRun] below for why this needs its own step)
